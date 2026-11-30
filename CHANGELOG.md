@@ -5,6 +5,13 @@ Tutte le modifiche rilevanti di nextm sono annotate in questo file.
 Il formato segue [Keep a Changelog](https://keepachangelog.com/it-IT/1.1.0/) e il progetto usa il
 [versionamento semantico](https://semver.org/lang/it/).
 
+## [0.1.8] - 2026-11-30
+
+### Corretto
+- **Adattamento Per-Monitor DPI della Finestra Hover su Cambi Schermo/Primario**: risolto il bug per cui collegando un monitor esterno (docking), cambiando lo schermo primario o passando tra monitor a risoluzione/DPI diversi (es. portatile al 150–200% e monitor esterno al 100%), la card popup risultava sproporzionata o fuori scala. Il DPI effettivo e l'area di lavoro (`rcWork`) vengono ora interrogati dinamicamente dal monitor sotto il cursore tramite `MonitorFromPoint` e `GetDpiForMonitor` (`shcore.dll` caricata dinamicamente con `FreeLibrary`), gestendo anche `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, `SPI_SETLOGICALDPIOVERRIDE` / `SPI_SETWORKAREA` e il timer di assestamento `TIMER_DISPLAY_SETTLE`.
+- **Prevenzione Sforamento Schermo (`compute_layout_in_work`)**: aggiunta la cascata adattiva del riquadro hover rispetto ai margini dell'area utile (`rcWork`) dello schermo corrente (1 colonna standard, poi 2 colonne bilanciate con separatore verticale, modalità compatta e clamp rigoroso finale con clipping GDI per colonna). Il riquadro non esce più dallo schermo verticale/orizzontale né scavalca monitor adiacenti.
+- **Gestione Multi-Monitor e DPI su Finestra di Ispezione**: sostituito `SPI_GETWORKAREA` con `monitor_for_window` in `InspectWindow`, aggiunto il ridimensionamento automatico su `cur_w > work_w || cur_h > work_h` e `WM_DISPLAYCHANGE`, clamp su `WM_DPICHANGED` / `WM_GETMINMAXINFO` e correzione del `.clamp` su schermi compatti.
+
 ## [0.1.7] - 2026-11-18
 
 ### Aggiunto

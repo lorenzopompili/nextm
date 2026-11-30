@@ -40,12 +40,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DrawIconEx, ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, HICON, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEWE, IMAGE_ICON,
     KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, RegisterClassExW,
-    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DISPLAYCHANGE,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::strings::Strings;
@@ -1897,13 +1897,10 @@ impl InspectWindow {
             wc.lpszClassName = INSPECT_CLASS.as_ptr();
             let _ = RegisterClassExW(&wc);
 
-            let mut work_area: RECT = zeroed();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work_area as *mut _ as _, 0);
-            let work_w = (work_area.right - work_area.left).max(800);
-            let work_h = (work_area.bottom - work_area.top).max(600);
-
-            let win_w = ((1100 * dpi as i32) / 96).clamp(880, (work_w - 40).max(600));
-            let win_h = ((700 * dpi as i32) / 96).clamp(560, (work_h - 40).max(450));
+            let work_area = crate::sys::shell::primary_work_area();
+            let (win_w, win_h) = target_inspect_size(dpi, work_area);
+            let work_w = work_area.right - work_area.left;
+            let work_h = work_area.bottom - work_area.top;
             let win_x = work_area.left + (work_w - win_w) / 2;
             let win_y = work_area.top + (work_h - win_h) / 2;
 
@@ -2046,43 +2043,7 @@ impl InspectWindow {
                 }
             }
         });
-
-        unsafe {
-            let mut wr: RECT = zeroed();
-            GetWindowRect(self.hwnd, &mut wr);
-            let cur_w = wr.right - wr.left;
-            let cur_h = wr.bottom - wr.top;
-            let dpi = crate::sys::shell::dpi_of(self.hwnd).max(96);
-
-            let mut work_area: RECT = zeroed();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work_area as *mut _ as _, 0);
-            let work_w = (work_area.right - work_area.left).max(800);
-            let work_h = (work_area.bottom - work_area.top).max(600);
-            let min_w = ((980 * dpi as i32) / 96).min(work_w - 40);
-            let min_h = ((640 * dpi as i32) / 96).min(work_h - 40);
-
-            let is_offscreen = wr.right <= work_area.left
-                || wr.left >= work_area.right
-                || wr.bottom <= work_area.top
-                || wr.top >= work_area.bottom;
-
-            if cur_w < min_w || cur_h < min_h || is_offscreen {
-                let target_w = ((1100 * dpi as i32) / 96).clamp(880, (work_w - 40).max(600));
-                let target_h = ((700 * dpi as i32) / 96).clamp(560, (work_h - 40).max(450));
-                let win_x = work_area.left + (work_w - target_w) / 2;
-                let win_y = work_area.top + (work_h - target_h) / 2;
-                SetWindowPos(self.hwnd, HWND_TOP, win_x, win_y, target_w, target_h, SWP_SHOWWINDOW);
-            }
-
-            apply_dwm_styling(self.hwnd, is_dark);
-            ShowWindow(self.hwnd, SW_RESTORE);
-            ShowWindow(self.hwnd, SW_SHOW);
-            SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, 0x0001 | 0x0002); // SWP_NOSIZE | SWP_NOMOVE
-            SetForegroundWindow(self.hwnd);
-            BringWindowToTop(self.hwnd);
-            SetTimer(self.hwnd, TIMER_REFRESH, 1000, None);
-            InvalidateRect(self.hwnd, null(), 0);
-        }
+        self.present_window(is_dark);
     }
 
     pub fn show_tab(&mut self, tab: InspectTab, is_dark: bool) {
@@ -2093,38 +2054,36 @@ impl InspectWindow {
                 st.reload_data();
             }
         });
+        self.present_window(is_dark);
+    }
 
-        unsafe {
-            let mut wr: RECT = zeroed();
-            GetWindowRect(self.hwnd, &mut wr);
-            let cur_w = wr.right - wr.left;
-            let cur_h = wr.bottom - wr.top;
-            let dpi = crate::sys::shell::dpi_of(self.hwnd).max(96);
-
-            let mut work_area: RECT = zeroed();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work_area as *mut _ as _, 0);
-            let work_w = (work_area.right - work_area.left).max(800);
-            let work_h = (work_area.bottom - work_area.top).max(600);
-            let min_w = ((980 * dpi as i32) / 96).min(work_w - 40);
-            let min_h = ((640 * dpi as i32) / 96).min(work_h - 40);
-
-            let is_offscreen = wr.right <= work_area.left
-                || wr.left >= work_area.right
-                || wr.bottom <= work_area.top
-                || wr.top >= work_area.bottom;
-
-            if cur_w < min_w || cur_h < min_h || is_offscreen {
-                let target_w = ((1100 * dpi as i32) / 96).clamp(880, (work_w - 40).max(600));
-                let target_h = ((700 * dpi as i32) / 96).clamp(560, (work_h - 40).max(450));
-                let win_x = work_area.left + (work_w - target_w) / 2;
-                let win_y = work_area.top + (work_h - target_h) / 2;
-                SetWindowPos(self.hwnd, HWND_TOP, win_x, win_y, target_w, target_h, SWP_SHOWWINDOW);
+    pub fn on_display_change(&mut self) {
+        if self.is_visible() {
+            unsafe {
+                sync_inspect_bounds_and_dpi(self.hwnd, false);
+                InvalidateRect(self.hwnd, null(), 0);
             }
+        } else {
+            let mon = crate::sys::shell::monitor_for_window(self.hwnd);
+            STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut()
+                    && st.dpi != mon.dpi
+                {
+                    unsafe {
+                        apply_inspect_dpi(self.hwnd, st, mon.dpi);
+                    }
+                }
+            });
+        }
+    }
 
+    fn present_window(&mut self, is_dark: bool) {
+        unsafe {
+            sync_inspect_bounds_and_dpi(self.hwnd, true);
             apply_dwm_styling(self.hwnd, is_dark);
             ShowWindow(self.hwnd, SW_RESTORE);
             ShowWindow(self.hwnd, SW_SHOW);
-            SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, 0x0001 | 0x0002);
+            SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, 0x0001 | 0x0002); // SWP_NOSIZE | SWP_NOMOVE
             SetForegroundWindow(self.hwnd);
             BringWindowToTop(self.hwnd);
             SetTimer(self.hwnd, TIMER_REFRESH, 1000, None);
@@ -2207,54 +2166,104 @@ unsafe fn apply_dwm_styling(hwnd: HWND, is_dark: bool) {
     FreeLibrary(dwm);
 }
 
+fn target_inspect_size(dpi: u32, work: RECT) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(400);
+    let work_h = (work.bottom - work.top).max(320);
+    let cap_w = (work_w - 40).max(360);
+    let cap_h = (work_h - 40).max(280);
+    let w = ((1100 * dpi as i32) / 96).min(cap_w).max(880.min(cap_w));
+    let h = ((700 * dpi as i32) / 96).min(cap_h).max(560.min(cap_h));
+    (w, h)
+}
+
+unsafe fn apply_inspect_dpi(hwnd: HWND, st: &mut InspectState, new_dpi: u32) {
+    let new_dpi = new_dpi.max(96);
+    st.dpi = new_dpi;
+    st.fonts.update_dpi(new_dpi);
+    SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let w = rc.right;
+    let top_h = st.top_bar_height();
+    let edit_h = st.scale(26);
+    let edit_w = st.scale(200).min((w / 4).max(80)).max(120);
+    let edit_x = (w - edit_w - st.scale(14)).max(0);
+    let edit_y = (top_h - edit_h) / 2;
+    SetWindowPos(st.search_edit, null_mut(), edit_x, edit_y, edit_w, edit_h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+unsafe fn sync_inspect_bounds_and_dpi(hwnd: HWND, show_window: bool) {
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hwnd, &mut wr);
+    let cur_w = wr.right - wr.left;
+    let cur_h = wr.bottom - wr.top;
+    let mon = crate::sys::shell::monitor_for_window(hwnd);
+    let dpi = mon.dpi;
+    let work_area = mon.work;
+    let work_w = (work_area.right - work_area.left).max(400);
+    let work_h = (work_area.bottom - work_area.top).max(320);
+
+    STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut()
+            && st.dpi != dpi
+        {
+            apply_inspect_dpi(hwnd, st, dpi);
+        }
+    });
+
+    let min_w = ((980 * dpi as i32) / 96).min(work_w - 40);
+    let min_h = ((640 * dpi as i32) / 96).min(work_h - 40);
+    let is_offscreen = wr.right <= work_area.left
+        || wr.left >= work_area.right
+        || wr.bottom <= work_area.top
+        || wr.top >= work_area.bottom;
+    let too_large = cur_w > work_w || cur_h > work_h;
+
+    if cur_w < min_w || cur_h < min_h || too_large || is_offscreen {
+        let (target_w, target_h) = target_inspect_size(dpi, work_area);
+        let win_x = work_area.left + (work_w - target_w) / 2;
+        let win_y = work_area.top + (work_h - target_h) / 2;
+        let flags = if show_window { SWP_SHOWWINDOW } else { SWP_NOZORDER | SWP_NOACTIVATE };
+        SetWindowPos(hwnd, HWND_TOP, win_x, win_y, target_w, target_h, flags);
+    }
+}
+
 unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
         0x02E0 => {
             // WM_DPICHANGED: LOWORD(wparam) = X DPI, HIWORD(wparam) = Y DPI
-            let new_dpi = (wparam & 0xFFFF) as u32;
+            let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
             let prc = lparam as *const RECT;
             if !prc.is_null() {
-                let r = unsafe { *prc };
+                let mut r = unsafe { *prc };
+                let mon = crate::sys::shell::monitor_for_window(hwnd);
+                let work = mon.work;
+                let max_w = (work.right - work.left).max(400);
+                let max_h = (work.bottom - work.top).max(320);
+                let rw = (r.right - r.left).min(max_w);
+                let rh = (r.bottom - r.top).min(max_h);
+                r.left = r.left.clamp(work.left, (work.right - rw).max(work.left));
+                r.top = r.top.clamp(work.top, (work.bottom - rh).max(work.top));
                 unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
             STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.dpi = new_dpi;
                     unsafe {
-                        st.fonts.update_dpi(new_dpi);
-                        SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
-                        let mut rc: RECT = zeroed();
-                        GetClientRect(hwnd, &mut rc);
-                        let w = rc.right;
-                        let top_h = st.top_bar_height();
-                        let edit_h = st.scale(26);
-                        let edit_w = st.scale(200).min(w / 4).max(120);
-                        let edit_x = w - edit_w - st.scale(14);
-                        let edit_y = (top_h - edit_h) / 2;
-                        SetWindowPos(
-                            st.search_edit,
-                            null_mut(),
-                            edit_x,
-                            edit_y,
-                            edit_w,
-                            edit_h,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                        apply_inspect_dpi(hwnd, st, new_dpi);
                     }
                 }
             });
             unsafe { InvalidateRect(hwnd, null(), 0) };
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                sync_inspect_bounds_and_dpi(hwnd, false);
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -2276,9 +2285,12 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_GETMINMAXINFO => {
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            let dpi = crate::sys::shell::dpi_of(hwnd).max(96);
-            mmi.ptMinTrackSize.x = ((880 * dpi as i32) / 96).max(740);
-            mmi.ptMinTrackSize.y = ((480 * dpi as i32) / 96).max(400);
+            let mon = crate::sys::shell::monitor_for_window(hwnd);
+            let dpi = mon.dpi;
+            let work_w = (mon.work.right - mon.work.left - 20).max(400);
+            let work_h = (mon.work.bottom - mon.work.top - 20).max(320);
+            mmi.ptMinTrackSize.x = ((880 * dpi as i32) / 96).max(740).min(work_w);
+            mmi.ptMinTrackSize.y = ((480 * dpi as i32) / 96).max(400).min(work_h);
             0
         }
         WM_SIZE => {
@@ -6326,5 +6338,17 @@ mod tests {
         st.apply_filter();
         assert_eq!(st.row_count(), 1);
         assert_eq!(st.selected_index, Some(0));
+    }
+
+    #[test]
+    fn target_inspect_size_fits_small_and_hidpi_monitors() {
+        let small = RECT { left: 0, top: 0, right: 800, bottom: 560 };
+        let (w_s, h_s) = target_inspect_size(192, small);
+        assert!(w_s <= 800 - 40);
+        assert!(h_s <= 560 - 40);
+
+        let fhd_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let (w_f, h_f) = target_inspect_size(96, fhd_100);
+        assert_eq!((w_f, h_f), (1100, 700));
     }
 }

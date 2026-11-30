@@ -77,8 +77,10 @@ const TIMER_TICK: usize = 1;
 const TIMER_THEME: usize = 2;
 const TIMER_NET_REFRESH: usize = 3;
 const TIMER_HOVER_TRACK: usize = 4;
+const TIMER_DISPLAY_SETTLE: usize = 5;
 
 const HOVER_TRACK_MS: u32 = 120;
+const DISPLAY_SETTLE_MS: u32 = 400;
 
 /// Primo campione poco dopo l'avvio o la ripresa, per non mostrare "—" a lungo.
 const FIRST_TICK_MS: u32 = 300;
@@ -402,6 +404,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(App::on_display_change);
             0
         }
+        0x02E0 => {
+            // WM_DPICHANGED
+            with_app(App::on_display_change);
+            0
+        }
         WM_DEVICECHANGE => {
             with_app(App::on_device_change);
             0
@@ -680,6 +687,9 @@ impl App {
 
     fn on_device_change(&mut self) {
         self.net_needs_refresh = true;
+        unsafe {
+            SetCoalescableTimer(self.hwnd, TIMER_DISPLAY_SETTLE, DISPLAY_SETTLE_MS, None, 50);
+        }
     }
 
     fn show_balloon(&mut self, text: &[u16], kind: Balloon) {
@@ -924,6 +934,10 @@ impl App {
                 if should_hide {
                     self.hide_hover();
                 }
+            }
+            TIMER_DISPLAY_SETTLE => {
+                unsafe { KillTimer(self.hwnd, TIMER_DISPLAY_SETTLE) };
+                self.refresh_display_dpi();
             }
             _ => {}
         }
@@ -1598,6 +1612,7 @@ impl App {
     }
 
     fn on_hover(&mut self, _id: u32, x: i32, y: i32) {
+        let pt = shell::cursor_pos().unwrap_or(POINT { x, y });
         let now = now_ms();
         let was_hovering = now < self.hover_until;
         self.hover_until = now.saturating_add(HOVER_MS);
@@ -1606,12 +1621,13 @@ impl App {
         }
 
         let is_visible = self.hover_win.as_ref().is_some_and(|h| h.is_visible());
-        let anchor_moved = self.hover_win.as_ref().is_some_and(|h| h.anchor_distance(POINT { x, y }) > 35);
+        let anchor_moved = self.hover_win.as_ref().is_some_and(|h| h.anchor_distance(pt) > 35);
+        let mon_changed = self.hover_win.as_ref().is_some_and(|h| h.monitor_changed(pt));
 
-        if !is_visible || anchor_moved {
+        if !is_visible || anchor_moved || mon_changed {
             let snapshot = self.make_hover_snapshot();
             if let Some(hover) = &mut self.hover_win {
-                hover.show_or_update(snapshot, x, y);
+                hover.show_or_update(snapshot, pt.x, pt.y);
             }
         }
 
@@ -1748,7 +1764,7 @@ impl App {
         HoverSnapshot {
             is_dark: self.theme != Theme::Light,
             is_it,
-            dpi: self.dpi,
+            dpi: shell::cursor_pos().map_or(self.dpi, |pt| shell::monitor_at_point(pt).dpi),
             cpu_active: self.settings.is_metric_active(METRIC_CPU),
             cpu_percent: self.percent_cpu,
             cpu_utility: self.percent_utility,
@@ -1826,7 +1842,7 @@ impl App {
 
     fn on_taskbar_created(&mut self) {
         self.taskbar = shell::taskbar();
-        self.dpi = shell::dpi_of(self.taskbar);
+        self.dpi = shell::monitor_for_window(self.taskbar).dpi;
         let size = shell::small_icon_size(self.dpi);
         self.canvas.resize(size, size);
         self.tray_cpu = None;
@@ -1837,6 +1853,12 @@ impl App {
         self.tray_temp_gpu = None;
         self.tray_temp_disk = None;
         self.tray_static = None;
+        self.clear_drawn_cache();
+        self.sync_tray_icons();
+        self.tick();
+    }
+
+    fn clear_drawn_cache(&mut self) {
         self.drawn_cpu = None;
         self.drawn_ram = None;
         self.drawn_gpu = None;
@@ -1844,18 +1866,47 @@ impl App {
         self.drawn_temp_acpi = None;
         self.drawn_temp_gpu = None;
         self.drawn_temp_disk = None;
-        self.sync_tray_icons();
-        self.tick();
     }
 
     fn on_display_change(&mut self) {
+        self.hide_hover();
+        if let Some(win) = self.inspect_win.as_mut() {
+            win.on_display_change();
+        }
         self.on_taskbar_created();
+        unsafe {
+            SetCoalescableTimer(self.hwnd, TIMER_DISPLAY_SETTLE, DISPLAY_SETTLE_MS, None, 50);
+        }
+    }
+
+    fn refresh_display_dpi(&mut self) {
+        let taskbar = shell::taskbar();
+        let dpi = shell::monitor_for_window(taskbar).dpi;
+        if self.taskbar != taskbar || self.dpi != dpi {
+            self.taskbar = taskbar;
+            self.dpi = dpi;
+            let size = shell::small_icon_size(dpi);
+            self.canvas.resize(size, size);
+            self.clear_drawn_cache();
+            self.sync_tray_icons();
+            self.update_tray_content();
+        }
     }
 
     fn on_setting_change(&mut self, action: u32, area: SettingArea) {
         if action == SPI_SETHIGHCONTRAST || area == SettingArea::ImmersiveColorSet {
             unsafe {
                 SetCoalescableTimer(self.hwnd, TIMER_THEME, THEME_DEBOUNCE_MS, None, 50);
+            }
+        }
+        // SPI_SETLOGICALDPIOVERRIDE (0x009F) o SPI_SETWORKAREA (0x002F)
+        if action == 0x009F || action == 0x002F {
+            self.hide_hover();
+            if let Some(win) = self.inspect_win.as_mut() {
+                win.on_display_change();
+            }
+            unsafe {
+                SetCoalescableTimer(self.hwnd, TIMER_DISPLAY_SETTLE, DISPLAY_SETTLE_MS, None, 50);
             }
         }
     }

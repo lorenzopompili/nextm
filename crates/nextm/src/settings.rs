@@ -28,6 +28,7 @@ pub const ICON_TEMP_ACPI: u32 = 1 << 3;
 pub const ICON_TEMP_GPU: u32 = 1 << 4;
 pub const ICON_TEMP_DISK: u32 = 1 << 5;
 pub const ICON_GPU: u32 = 1 << 6;
+pub const ICON_CLICKPASTE: u32 = 1 << 7;
 
 pub const ICON_SYMBOL_CPU: u32 = 1 << 0;
 pub const ICON_SYMBOL_RAM: u32 = 1 << 1;
@@ -138,6 +139,28 @@ pub struct Settings {
     pub alert_disk_threshold: u8,
     /// Registratore blackbox (session flight recorder su CSV).
     pub blackbox_recording: bool,
+    /// ClickPaste: ritardo tra caratteri (ms).
+    pub clickpaste_delay_ms: u32,
+    /// ClickPaste: ritardo iniziale dopo il clic sul campo target (ms).
+    pub clickpaste_start_delay_ms: u32,
+    /// ClickPaste: gestione newline (0=Enter, 1=Shift+Enter, 2=Tab, 3=Ignore).
+    pub clickpaste_newline_mode: u32,
+    /// ClickPaste: rimuove newline finali prima di digitare.
+    pub clickpaste_trim_newline: bool,
+    /// ClickPaste: usa fallback Virtual-Key per console/VM che ignorano Unicode.
+    pub clickpaste_vk_fallback: bool,
+    /// ClickPaste: svuota la clipboard al termine della digitazione.
+    pub clickpaste_clear_after: bool,
+    /// ClickPaste: soglia massima caratteri prima della conferma di sicurezza (0 = illimitata).
+    pub clickpaste_max_chars: u32,
+    /// Mostra Wi-Fi & Ping RTT nel riquadro hover (default OFF, zero costo se disattivato).
+    pub hover_net_diag: bool,
+    /// Mostra badge Microfono/Webcam attivi nel riquadro hover.
+    pub hover_privacy: bool,
+    /// Mostra vita residua % e temperatura NVMe S.M.A.R.T. nel riquadro hover.
+    pub hover_smart: bool,
+    /// Mostra riepilogo processi bloccati/leak/orfani nel riquadro hover.
+    pub hover_health: bool,
 }
 
 impl Default for Settings {
@@ -182,13 +205,24 @@ impl Default for Settings {
             alert_disk: false,
             alert_disk_threshold: 90,
             blackbox_recording: false,
+            clickpaste_delay_ms: 5,
+            clickpaste_start_delay_ms: 300,
+            clickpaste_newline_mode: 0,
+            clickpaste_trim_newline: true,
+            clickpaste_vk_fallback: false,
+            clickpaste_clear_after: false,
+            clickpaste_max_chars: 4096,
+            hover_net_diag: false,
+            hover_privacy: false,
+            hover_smart: false,
+            hover_health: false,
         }
     }
 }
 
 impl Settings {
     /// Le coppie da salvare, sempre nello stesso ordine.
-    pub fn to_pairs(self) -> [(&'static str, u32); 35] {
+    pub fn to_pairs(self) -> [(&'static str, u32); 46] {
         let mut power = 0;
         if self.pause_display {
             power |= POWER_PAUSE_DISPLAY;
@@ -262,6 +296,17 @@ impl Settings {
             ("AlertDisk", u32::from(self.alert_disk)),
             ("AlertDiskThreshold", self.alert_disk_threshold as u32),
             ("BlackboxRecording", u32::from(self.blackbox_recording)),
+            ("ClickPasteDelayMs", self.clickpaste_delay_ms),
+            ("ClickPasteStartDelayMs", self.clickpaste_start_delay_ms),
+            ("ClickPasteNewlineMode", self.clickpaste_newline_mode),
+            ("ClickPasteTrimNewline", u32::from(self.clickpaste_trim_newline)),
+            ("ClickPasteVkFallback", u32::from(self.clickpaste_vk_fallback)),
+            ("ClickPasteClearAfter", u32::from(self.clickpaste_clear_after)),
+            ("ClickPasteMaxChars", self.clickpaste_max_chars),
+            ("HoverNetDiag", u32::from(self.hover_net_diag)),
+            ("HoverPrivacy", u32::from(self.hover_privacy)),
+            ("HoverSmart", u32::from(self.hover_smart)),
+            ("HoverHealth", u32::from(self.hover_health)),
         ]
     }
 
@@ -318,6 +363,17 @@ impl Settings {
         let alert_disk = get("AlertDisk").is_some_and(|v| v != 0);
         let alert_disk_threshold = get("AlertDiskThreshold").unwrap_or(90).clamp(1, 100) as u8;
         let blackbox_recording = get("BlackboxRecording").is_some_and(|v| v != 0);
+        let clickpaste_delay_ms = get("ClickPasteDelayMs").unwrap_or(d.clickpaste_delay_ms).min(200);
+        let clickpaste_start_delay_ms = get("ClickPasteStartDelayMs").unwrap_or(d.clickpaste_start_delay_ms).min(5000);
+        let clickpaste_newline_mode = get("ClickPasteNewlineMode").unwrap_or(d.clickpaste_newline_mode).min(3);
+        let clickpaste_trim_newline = get("ClickPasteTrimNewline").map_or(d.clickpaste_trim_newline, |v| v != 0);
+        let clickpaste_vk_fallback = get("ClickPasteVkFallback").is_some_and(|v| v != 0);
+        let clickpaste_clear_after = get("ClickPasteClearAfter").is_some_and(|v| v != 0);
+        let clickpaste_max_chars = get("ClickPasteMaxChars").unwrap_or(d.clickpaste_max_chars);
+        let hover_net_diag = get("HoverNetDiag").is_some_and(|v| v != 0);
+        let hover_privacy = get("HoverPrivacy").is_some_and(|v| v != 0);
+        let hover_smart = get("HoverSmart").is_some_and(|v| v != 0);
+        let hover_health = get("HoverHealth").is_some_and(|v| v != 0);
 
         Settings {
             interval_ms,
@@ -354,6 +410,17 @@ impl Settings {
             alert_disk,
             alert_disk_threshold,
             blackbox_recording,
+            clickpaste_delay_ms,
+            clickpaste_start_delay_ms,
+            clickpaste_newline_mode,
+            clickpaste_trim_newline,
+            clickpaste_vk_fallback,
+            clickpaste_clear_after,
+            clickpaste_max_chars,
+            hover_net_diag,
+            hover_privacy,
+            hover_smart,
+            hover_health,
         }
     }
 
@@ -370,7 +437,16 @@ impl Settings {
     }
 
     pub fn has_any_icon(&self) -> bool {
-        self.icons & (ICON_CPU | ICON_RAM | ICON_NET | ICON_TEMP_ACPI | ICON_TEMP_GPU | ICON_TEMP_DISK | ICON_GPU) != 0
+        self.icons
+            & (ICON_CPU
+                | ICON_RAM
+                | ICON_NET
+                | ICON_TEMP_ACPI
+                | ICON_TEMP_GPU
+                | ICON_TEMP_DISK
+                | ICON_GPU
+                | ICON_CLICKPASTE)
+            != 0
     }
 
     /// `true` se la notifica del primo avvio va mostrata a questo avvio.
@@ -481,6 +557,17 @@ mod tests {
             alert_disk: true,
             alert_disk_threshold: 95,
             blackbox_recording: true,
+            clickpaste_delay_ms: 25,
+            clickpaste_start_delay_ms: 500,
+            clickpaste_newline_mode: 1,
+            clickpaste_trim_newline: false,
+            clickpaste_vk_fallback: true,
+            clickpaste_clear_after: true,
+            clickpaste_max_chars: 2048,
+            hover_net_diag: true,
+            hover_privacy: true,
+            hover_smart: true,
+            hover_health: true,
         };
         assert_eq!(roundtrip(custom), custom);
     }

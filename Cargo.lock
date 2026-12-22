@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "nextm"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "nextm-metrics",
  "nextm-render",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "nextm-metrics"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "windows-link",
  "windows-sys",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "nextm-render"
-version = "0.1.9"
+version = "0.2.0"
 
 [[package]]
 name = "version_check"
@@ -33,31 +33,31 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "windows-link"
-version = "0.2.1"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-sys"
-version = "0.61.2"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link",
 ]
 
 [[package]]
 name = "winresource"
-version = "0.1.31"
+version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0986a8b1d586b7d3e4fe3d9ea39fb451ae22869dcea4aa109d287a374d866087"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
  "version_check",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "windows-sys",
 ]

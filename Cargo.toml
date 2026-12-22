@@ -4,14 +4,14 @@ members = ["crates/nextm-metrics", "crates/nextm-render", "crates/nextm", "tools
 default-members = ["crates/nextm-metrics", "crates/nextm-render", "crates/nextm"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-windows-sys = "0.61"
-windows-link = "0.2"
+windows-sys = "0.101"
+windows-link = "0.101"
 nextm-metrics = { path = "crates/nextm-metrics" }
 nextm-render = { path = "crates/nextm-render" }
 

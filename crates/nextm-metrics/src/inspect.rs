@@ -245,8 +245,15 @@ pub struct ServiceInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRecord {
     pub pid: u32,
+    pub ppid: u32,
+    pub create_time_100ns: u64,
     pub name: String,
     pub threads: u32,
+    pub handle_count: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub session_id: u32,
+    pub base_priority: i32,
     pub working_set_bytes: u64,
     pub private_bytes: u64,
     pub cpu_time_100ns: u64,

@@ -33,7 +33,7 @@ pub struct SHELLEXECUTEINFOW {
 
 pub const SEE_MASK_NOCLOSEPROCESS: u32 = 0x00000040;
 
-windows_link::link!("shell32.dll" "system" fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32);
+windows_link::link!("shell32.dll" "system" fn ShellExecuteExW(p_exec_info: *mut SHELLEXECUTEINFOW) -> i32);
 
 /// Restituisce `true` se il processo corrente è in esecuzione con privilegi elevati (Amministratore).
 pub fn is_elevated() -> bool {

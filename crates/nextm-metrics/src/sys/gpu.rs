@@ -246,6 +246,70 @@ impl GpuMetricsSampler {
             vram_total_bytes: total_vram_limit,
         })
     }
+
+    /// Legge la memoria GPU dedicata/committed per un singolo processo (`pid`) sull'adapter `luid_val`.
+    pub fn sample_process_vram(&self, pid: u32, luid_val: u64) -> Option<u64> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT: u32 = 4;
+
+        if pid == 0 || pid == 4 {
+            return None;
+        }
+        let adapter_luid = Luid { low_part: (luid_val & 0xFFFF_FFFF) as u32, high_part: (luid_val >> 32) as i32 };
+        let mut adapter_stats = D3dkmtQuerystatistics {
+            query_type: D3DKMT_QUERYSTATISTICS_ADAPTER,
+            adapter_luid,
+            h_process: core::ptr::null_mut(),
+            query_result: [0; 1024],
+        };
+        if unsafe { (self.query_stats)(&mut adapter_stats) } != 0 {
+            return None;
+        }
+        let nb_segments = u32::from_ne_bytes(adapter_stats.query_result[0..4].try_into().unwrap_or([0; 4])).min(16);
+
+        let h_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h_proc.is_null() {
+            return None;
+        }
+
+        let mut total_bytes = 0u64;
+        let mut any_ok = false;
+        for seg_idx in 0..nb_segments {
+            let mut ps = D3dkmtQuerystatistics {
+                query_type: D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
+                adapter_luid,
+                h_process: h_proc,
+                query_result: [0; 1024],
+            };
+            ps.query_result[0..4].copy_from_slice(&seg_idx.to_ne_bytes());
+            if unsafe { (self.query_stats)(&mut ps) } == 0 {
+                any_ok = true;
+                // BytesCommitted occupa i primi 8 byte di ProcessSegmentInformation.
+                let committed = u64::from_ne_bytes(ps.query_result[0..8].try_into().unwrap_or([0; 8]));
+                total_bytes = total_bytes.saturating_add(committed);
+            }
+        }
+        unsafe { CloseHandle(h_proc) };
+        any_ok.then_some(total_bytes)
+    }
+
+    /// Restituisce l'LUID del primo adapter GPU disponibile.
+    pub fn first_adapter_luid(&self) -> Option<u64> {
+        let mut raw_adapters = [D3dkmtAdapterinfo2 {
+            h_adapter: 0,
+            adapter_luid: Luid::default(),
+            num_sources: 0,
+            b_present_move_regions_preferred: 0,
+        }; 8];
+        let mut enum_struct = D3dkmtEnumadapters2 { num_adapters: 8, p_adapters: raw_adapters.as_mut_ptr() };
+        if unsafe { (self.enum_adapters)(&mut enum_struct) } != 0 || enum_struct.num_adapters == 0 {
+            return None;
+        }
+        let l = raw_adapters[0].adapter_luid;
+        Some((u64::from(l.high_part as u32) << 32) | u64::from(l.low_part))
+    }
 }
 
 #[cfg(test)]

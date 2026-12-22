@@ -42,10 +42,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::settings::{
-    CpuMode, ICON_CPU, ICON_GPU, ICON_NET, ICON_RAM, ICON_SYMBOL_CPU, ICON_SYMBOL_GPU, ICON_SYMBOL_RAM,
-    ICON_SYMBOL_TEMP_ACPI, ICON_SYMBOL_TEMP_DISK, ICON_SYMBOL_TEMP_GPU, ICON_TEMP_ACPI, ICON_TEMP_DISK, ICON_TEMP_GPU,
-    METRIC_CPU, METRIC_GPU, METRIC_NET, METRIC_RAM, METRIC_TEMP_ACPI, METRIC_TEMP_DISK, METRIC_TEMP_GPU, NetMode,
-    SaturationMode, Settings,
+    CpuMode, ICON_CLICKPASTE, ICON_CPU, ICON_GPU, ICON_NET, ICON_RAM, ICON_SYMBOL_CPU, ICON_SYMBOL_GPU,
+    ICON_SYMBOL_RAM, ICON_SYMBOL_TEMP_ACPI, ICON_SYMBOL_TEMP_DISK, ICON_SYMBOL_TEMP_GPU, ICON_TEMP_ACPI,
+    ICON_TEMP_DISK, ICON_TEMP_GPU, METRIC_CPU, METRIC_GPU, METRIC_NET, METRIC_RAM, METRIC_TEMP_ACPI, METRIC_TEMP_DISK,
+    METRIC_TEMP_GPU, NetMode, SaturationMode, Settings,
 };
 use crate::strings::{self, Strings};
 use crate::sys::autostart;
@@ -72,6 +72,7 @@ const ID_TEMP_ACPI: u32 = 4;
 const ID_TEMP_GPU: u32 = 5;
 const ID_TEMP_DISK: u32 = 6;
 const ID_GPU: u32 = 7;
+const ID_CLICKPASTE: u32 = 8;
 const ID_STATIC: u32 = 1;
 
 const TIMER_TICK: usize = 1;
@@ -174,9 +175,67 @@ pub const CMD_GPU_ICON_SYMBOL: u32 = 322;
 pub const CMD_BLACKBOX_TOGGLE: u32 = 330;
 pub const CMD_BLACKBOX_OPEN_DIR: u32 = 331;
 
+pub const CMD_CLICKPASTE_ICON: u32 = 340;
+pub const CMD_CLICKPASTE_SPEED_CYCLE: u32 = 341;
+pub const CMD_CLICKPASTE_START_DELAY_CYCLE: u32 = 342;
+pub const CMD_CLICKPASTE_NEWLINE_CYCLE: u32 = 343;
+pub const CMD_CLICKPASTE_TRIM: u32 = 344;
+pub const CMD_CLICKPASTE_VK_FALLBACK: u32 = 345;
+pub const CMD_CLICKPASTE_CLEAR_AFTER: u32 = 346;
+pub const CMD_CLICKPASTE_TARGET: u32 = 347;
+pub const CMD_CLICKPASTE_COUNTDOWN: u32 = 348;
+
+pub const CMD_TOOLS_OPEN: u32 = 350;
+pub const CMD_CROSSHAIR_INSPECT: u32 = 351;
+pub const CMD_FLUSH_DNS: u32 = 352;
+pub const CMD_COPY_LOCAL_IP: u32 = 353;
+
+pub const CMD_CAFFEINE_OFF: u32 = 360;
+pub const CMD_CAFFEINE_30M: u32 = 361;
+pub const CMD_CAFFEINE_1H: u32 = 362;
+pub const CMD_CAFFEINE_2H: u32 = 363;
+pub const CMD_CAFFEINE_ALWAYS: u32 = 364;
+pub const CMD_DIAG_OPEN: u32 = 370;
+pub const CMD_QUICK_SEARCH: u32 = 371;
+pub const CMD_HOVER_NET_DIAG: u32 = 372;
+pub const CMD_HOVER_PRIVACY: u32 = 373;
+pub const CMD_HOVER_SMART: u32 = 374;
+pub const CMD_HOVER_HEALTH: u32 = 375;
+
+pub const CMD_NAV_PROCESSES: u32 = 380;
+pub const CMD_NAV_NET_SOCKETS: u32 = 381;
+pub const CMD_NAV_NET_FEED: u32 = 382;
+pub const CMD_NAV_NET_IP: u32 = 383;
+pub const CMD_NAV_SYS_SERVICES: u32 = 384;
+pub const CMD_NAV_SYS_STARTUP: u32 = 385;
+pub const CMD_NAV_SYS_SMART: u32 = 386;
+pub const CMD_NAV_SYS_PRIVACY: u32 = 387;
+pub const CMD_NAV_SYS_EVENTS: u32 = 388;
+pub const CMD_NAV_TOOLS_CLICKPASTE: u32 = 389;
+pub const CMD_NAV_TOOLS_CAFFEINE: u32 = 390;
+pub const CMD_NAV_TOOLS_ACTIONS: u32 = 391;
+pub const CMD_NAV_TOOLS_DIAG: u32 = 392;
+pub const CMD_NAV_SETTINGS: u32 = 393;
+pub const CMD_NAV_INFO: u32 = 394;
+pub const CMD_CROSSHAIR_SOCKETS: u32 = 395;
+
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(u32::MAX);
 static MSG_ACTIVATE: AtomicU32 = AtomicU32::new(u32::MAX);
 static MSG_EXIT: AtomicU32 = AtomicU32::new(u32::MAX);
+static MENU_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+struct MenuOpenGuard;
+impl MenuOpenGuard {
+    fn enter() -> Self {
+        MENU_OPEN.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        MENU_OPEN.store(false, Ordering::Relaxed);
+    }
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -265,6 +324,7 @@ pub struct App {
     tray_temp_acpi: Option<TrayIcon>,
     tray_temp_gpu: Option<TrayIcon>,
     tray_temp_disk: Option<TrayIcon>,
+    tray_clickpaste: Option<TrayIcon>,
     tray_static: Option<TrayIcon>,
 
     canvas: Canvas,
@@ -343,6 +403,15 @@ pub struct App {
     cpu_throttled: bool,
     cpu_mhz: Option<u32>,
     last_throttle_check: u64,
+    cached_net_diag: Option<nextm_metrics::sys::net_diag::NetDiagSnapshot>,
+    last_net_diag_tick: u64,
+    net_diag_rx: Option<std::sync::mpsc::Receiver<nextm_metrics::sys::net_diag::NetDiagSnapshot>>,
+    cached_privacy: Option<nextm_metrics::sys::privacy::PrivacyStatus>,
+    last_privacy_tick: u64,
+    cached_smart: Vec<(u32, u8, i32)>,
+    last_smart_tick: u64,
+    cached_health: (usize, usize, usize),
+    last_health_tick: u64,
     blackbox: Option<crate::sys::blackbox::BlackboxRecorder>,
     cpu_history: Vec<u8>,
     ram_history: Vec<u8>,
@@ -474,7 +543,30 @@ unsafe fn setting_area(lparam: LPARAM) -> SettingArea {
     SettingArea::ImmersiveColorSet
 }
 
+static LAST_CLICKPASTE_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn on_tray(hwnd: HWND, ev: tray::TrayEvent) {
+    if ev.id == ID_CLICKPASTE {
+        match ev.event {
+            WM_CONTEXTMENU => {
+                with_app(App::hide_hover);
+                show_clickpaste_menu(hwnd, ev.x, ev.y);
+            }
+            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
+                with_app(App::hide_hover);
+                // Debounce: in NOTIFYICON_VERSION_4 un clic genera spesso sia NIN_SELECT
+                // sia WM_LBUTTONUP a pochi ms di distanza, annullando subito il mirino.
+                let now = now_ms();
+                let prev = LAST_CLICKPASTE_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 350 {
+                    LAST_CLICKPASTE_MS.store(now, Ordering::Relaxed);
+                    execute_command(CMD_CLICKPASTE_TARGET);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     match ev.event {
         WM_CONTEXTMENU => {
             with_app(App::hide_hover);
@@ -485,7 +577,9 @@ fn on_tray(hwnd: HWND, ev: tray::TrayEvent) {
             with_app(App::show_inspect);
         }
         WM_MOUSEMOVE => {
-            with_app(|a| a.on_hover(ev.id, ev.x, ev.y));
+            if !MENU_OPEN.load(Ordering::Relaxed) {
+                with_app(|a| a.on_hover(ev.id, ev.x, ev.y));
+            }
         }
         NIN_BALLOONUSERCLICK => {
             with_app(App::on_balloon_click);
@@ -498,20 +592,182 @@ fn on_tray(hwnd: HWND, ev: tray::TrayEvent) {
     }
 }
 
+fn show_clickpaste_menu(hwnd: HWND, x: i32, y: i32) {
+    let Some(menu) = PopupMenu::new() else { return };
+    let Some((settings, is_it, dark)) =
+        with_app(|a| (a.settings, core::ptr::eq(a.s, &strings::IT), a.theme != Theme::Light))
+    else {
+        return;
+    };
+    let nl = crate::sys::clickpaste::NewlineMode::from_u32(settings.clickpaste_newline_mode);
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(core::iter::once(0)).collect() };
+    menu.item(
+        CMD_CLICKPASTE_TARGET,
+        &w(if is_it {
+            "Scegli campo col mirino (Win+Esc / Esc = STOP)"
+        } else {
+            "Pick field with crosshair (Win+Esc / Esc = STOP)"
+        }),
+        false,
+    );
+    menu.item(
+        CMD_CLICKPASTE_COUNTDOWN,
+        &w(if is_it { "Incolla nella finestra attiva tra 3s" } else { "Type into active window in 3s" }),
+        false,
+    );
+    menu.separator();
+    menu.item(
+        CMD_CLICKPASTE_SPEED_CYCLE,
+        &w(&format!("{}: {} ms", if is_it { "Velocità" } else { "Speed" }, settings.clickpaste_delay_ms)),
+        false,
+    );
+    menu.item(
+        CMD_CLICKPASTE_START_DELAY_CYCLE,
+        &w(&format!(
+            "{}: {} ms",
+            if is_it { "Ritardo iniziale" } else { "Start delay" },
+            settings.clickpaste_start_delay_ms
+        )),
+        false,
+    );
+    menu.item(
+        CMD_CLICKPASTE_NEWLINE_CYCLE,
+        &w(&format!("{}: {}", if is_it { "A capo" } else { "Newline" }, nl.label(is_it))),
+        false,
+    );
+    menu.item(
+        CMD_CLICKPASTE_TRIM,
+        &w(if is_it { "Rimuovi a capo finale" } else { "Trim trailing newline" }),
+        settings.clickpaste_trim_newline,
+    );
+    menu.item(
+        CMD_CLICKPASTE_CLEAR_AFTER,
+        &w(if is_it { "Svuota clipboard dopo" } else { "Clear clipboard after" }),
+        settings.clickpaste_clear_after,
+    );
+    menu.item(CMD_CLICKPASTE_VK_FALLBACK, &w("Fallback Virtual-Key (VM)"), settings.clickpaste_vk_fallback);
+    menu.separator();
+    menu.item(
+        CMD_CLICKPASTE_ICON,
+        &w(if is_it { "Disattiva icona ClickPaste" } else { "Disable ClickPaste icon" }),
+        false,
+    );
+    darkmenu::set_menu_theme(dark);
+    let _menu_guard = MenuOpenGuard::enter();
+    let cmd = menu.track(hwnd, x, y);
+    drop(_menu_guard);
+    if cmd != 0 {
+        execute_command(cmd);
+    }
+}
+
 fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let Some(menu) = PopupMenu::new() else { return };
-    let Some(s) = with_app(|a| a.s) else { return };
-    let dark = with_app(|a| a.theme != Theme::Light).unwrap_or(true);
+    let Some((s, is_it, dark, cp_on)) = with_app(|a| {
+        (a.s, core::ptr::eq(a.s, &strings::IT), a.theme != Theme::Light, a.settings.is_icon_active(ICON_CLICKPASTE))
+    }) else {
+        return;
+    };
+    let w = |txt: &str| -> Vec<u16> { txt.encode_utf16().chain(core::iter::once(0)).collect() };
+
+    // Voci allineate 1:1 con il menu laterale della finestra principale
+    menu.item(CMD_NAV_PROCESSES, &w(if is_it { "Processi" } else { "Processes" }), false);
+    if let Some(net_sub) = PopupMenu::new() {
+        net_sub.item(CMD_NAV_NET_SOCKETS, &w(if is_it { "Connessioni" } else { "Connections" }), false);
+        net_sub.item(CMD_NAV_NET_FEED, &w(if is_it { "Feed Live" } else { "Live Feed" }), false);
+        net_sub.item(CMD_NAV_NET_IP, &w(if is_it { "Interfacce & IP" } else { "Interfaces & IP" }), false);
+        menu.submenu(&w(if is_it { "Rete" } else { "Network" }), net_sub);
+    }
+    if let Some(sys_sub) = PopupMenu::new() {
+        sys_sub.item(CMD_NAV_SYS_SERVICES, &w(if is_it { "Servizi" } else { "Services" }), false);
+        sys_sub.item(CMD_NAV_SYS_STARTUP, &w(if is_it { "Avvio" } else { "Startup" }), false);
+        sys_sub.item(CMD_NAV_SYS_SMART, &w(if is_it { "Dischi & SMART" } else { "Disks & SMART" }), false);
+        sys_sub.item(CMD_NAV_SYS_PRIVACY, &w("Privacy (Mic/Cam)"), false);
+        sys_sub.item(CMD_NAV_SYS_EVENTS, &w(if is_it { "Eventi & Crash" } else { "Events & Crashes" }), false);
+        menu.submenu(&w(if is_it { "Sistema" } else { "System" }), sys_sub);
+    }
+    if let Some(tools_sub) = PopupMenu::new() {
+        tools_sub.item(CMD_NAV_TOOLS_CLICKPASTE, &w("ClickPaste"), false);
+        tools_sub.item(CMD_NAV_TOOLS_CAFFEINE, &w(if is_it { "Tieni Sveglio" } else { "Keep Awake" }), false);
+        tools_sub.item(CMD_NAV_TOOLS_ACTIONS, &w(if is_it { "Azioni rapide" } else { "Quick actions" }), false);
+        tools_sub.item(CMD_NAV_TOOLS_DIAG, &w(if is_it { "Diagnostica" } else { "Diagnostics" }), false);
+        menu.submenu(&w(if is_it { "Strumenti" } else { "Tools" }), tools_sub);
+    }
+    menu.separator();
+    if let Some(act_sub) = PopupMenu::new() {
+        act_sub.item(
+            CMD_CROSSHAIR_INSPECT,
+            &w(if is_it { "Mirino Finestra → Dettagli" } else { "Window → Details Crosshair" }),
+            false,
+        );
+        act_sub.item(
+            CMD_CROSSHAIR_SOCKETS,
+            &w(if is_it { "Mirino Finestra → Connessioni" } else { "Window → Connections Crosshair" }),
+            false,
+        );
+        act_sub.item(
+            CMD_CLICKPASTE_ICON,
+            &w(if is_it { "Icona ClickPaste nella tray" } else { "ClickPaste tray icon" }),
+            cp_on,
+        );
+        if let Some(caf_sub) = PopupMenu::new() {
+            let (cur_caf, _) = crate::sys::power_tools::caffeine_status();
+            use crate::sys::power_tools::CaffeineMode;
+            caf_sub.radio(CMD_CAFFEINE_OFF, &w(CaffeineMode::Off.label(is_it)), cur_caf == CaffeineMode::Off);
+            caf_sub.radio(CMD_CAFFEINE_30M, &w(CaffeineMode::Min30.label(is_it)), cur_caf == CaffeineMode::Min30);
+            caf_sub.radio(CMD_CAFFEINE_1H, &w(CaffeineMode::Hour1.label(is_it)), cur_caf == CaffeineMode::Hour1);
+            caf_sub.radio(CMD_CAFFEINE_2H, &w(CaffeineMode::Hour2.label(is_it)), cur_caf == CaffeineMode::Hour2);
+            caf_sub.radio(CMD_CAFFEINE_ALWAYS, &w(CaffeineMode::Always.label(is_it)), cur_caf == CaffeineMode::Always);
+            act_sub.submenu(&w(if is_it { "Tieni Sveglio" } else { "Keep Awake" }), caf_sub);
+        }
+        act_sub.separator();
+        act_sub.item(CMD_FLUSH_DNS, &w("Flush DNS"), false);
+        act_sub.item(CMD_COPY_LOCAL_IP, &w(if is_it { "Copia IP locale" } else { "Copy local IP" }), false);
+        menu.submenu(&w(if is_it { "Azioni rapide" } else { "Quick actions" }), act_sub);
+    }
+    menu.separator();
+    menu.item(CMD_NAV_SETTINGS, &w(if is_it { "Impostazioni" } else { "Settings" }), false);
+    menu.item(CMD_QUICK_SEARCH, &w(if is_it { "Cerca ovunque (Ctrl+K)" } else { "Search all (Ctrl+K)" }), false);
+    menu.item(CMD_NAV_INFO, &w(if is_it { "Info" } else { "About" }), false);
     menu.item(CMD_CHECK_UPDATES, s.menu_check_updates, false);
     menu.separator();
     menu.item(CMD_EXIT, s.menu_exit, false);
+
     darkmenu::set_menu_theme(dark);
+    let _menu_guard = MenuOpenGuard::enter();
     let cmd = menu.track(hwnd, x, y);
+    drop(_menu_guard);
     if cmd == CMD_EXIT {
         unsafe { DestroyWindow(hwnd) };
-    } else if cmd == CMD_CHECK_UPDATES {
-        execute_command(CMD_CHECK_UPDATES);
+    } else if cmd != 0 {
+        execute_command(cmd);
     }
+}
+
+/// Apre la finestra di dettaglio processo dal PID selezionato tramite Mirino.
+pub fn inspect_pid_from_crosshair(pid: u32) {
+    let info = with_app(|a| (a.hwnd, a.theme != Theme::Light, core::ptr::eq(a.s, &strings::IT)));
+    if let Some((hwnd, is_dark, is_it)) = info {
+        crate::sys::inspect_win::open_detail_for_pid(hwnd, pid, is_dark, is_it);
+    }
+}
+
+/// Salva i parametri numerici di ClickPaste inseriti manualmente dall'utente.
+pub fn save_clickpaste_config(delay_ms: u32, start_delay_ms: u32, max_chars: u32) {
+    with_app(|a| {
+        a.settings.clickpaste_delay_ms = delay_ms.min(2_000);
+        a.settings.clickpaste_start_delay_ms = start_delay_ms.min(30_000);
+        a.settings.clickpaste_max_chars = max_chars.min(100_000);
+        a.save();
+    });
+}
+
+/// Imposta direttamente la modalità di gestione dei ritorni a capo per ClickPaste.
+pub fn set_clickpaste_newline(mode: u32) {
+    with_app(|a| {
+        a.settings.clickpaste_newline_mode = mode.min(3);
+        a.save();
+    });
 }
 
 /// Ottiene uno snapshot delle impostazioni correnti, dello stato autostart utente e admin.
@@ -573,6 +829,7 @@ impl App {
             tray_temp_acpi: None,
             tray_temp_gpu: None,
             tray_temp_disk: None,
+            tray_clickpaste: None,
             tray_static: None,
             canvas: Canvas::new(size, size),
             taskbar,
@@ -635,6 +892,15 @@ impl App {
             cpu_throttled: false,
             cpu_mhz: None,
             last_throttle_check: 0,
+            cached_net_diag: None,
+            last_net_diag_tick: 0,
+            net_diag_rx: None,
+            cached_privacy: None,
+            last_privacy_tick: 0,
+            cached_smart: Vec::new(),
+            last_smart_tick: 0,
+            cached_health: (0, 0, 0),
+            last_health_tick: 0,
             blackbox: None,
             cpu_history: Vec::new(),
             ram_history: Vec::new(),
@@ -730,6 +996,7 @@ impl App {
             self.tray_temp_acpi = None;
             self.tray_temp_gpu = None;
             self.tray_temp_disk = None;
+            self.tray_clickpaste = None;
             self.drawn_cpu = None;
             self.drawn_ram = None;
             self.drawn_gpu = None;
@@ -855,6 +1122,22 @@ impl App {
             self.tray_temp_disk = None;
             self.drawn_temp_disk = None;
         }
+
+        if self.settings.is_icon_active(ICON_CLICKPASTE) {
+            if self.tray_clickpaste.is_none() {
+                crate::sys::clickpaste::draw_clickpaste_icon(&mut self.canvas, self.palette.normal);
+                if let Some(icon) = Icon::from_canvas(&self.canvas) {
+                    let tip = if core::ptr::eq(self.s, &strings::IT) {
+                        wide!("ClickPaste — clic: mirino • Win+Esc / Esc: STOP")
+                    } else {
+                        wide!("ClickPaste — click: crosshair • Win+Esc / Esc: STOP")
+                    };
+                    self.tray_clickpaste = TrayIcon::add(self.hwnd, ID_CLICKPASTE, &icon, tip);
+                }
+            }
+        } else {
+            self.tray_clickpaste = None;
+        }
     }
 
     fn arm_timer(&mut self, ms: u32) {
@@ -946,6 +1229,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        crate::sys::power_tools::tick_caffeine();
         let now = now_ms();
         let hovering = now < self.hover_until;
 
@@ -1248,9 +1532,10 @@ impl App {
         };
         build_tooltip(&mut self.tip_sent, self.s, is_it, &tooltip_data);
 
-        // 8. Aggiorna la finestra di hover se visibile e mantieni pronti i campionatori
-        let hover_visible = self.hover_win.as_ref().is_some_and(|h| h.is_visible());
-        if hover_visible || hovering || self.first_tick {
+        // 8. Aggiorna la finestra di hover se visibile e nessun menu contestuale è aperto
+        let menu_open = MENU_OPEN.load(Ordering::Relaxed);
+        let hover_visible = !menu_open && self.hover_win.as_ref().is_some_and(|h| h.is_visible());
+        if hover_visible || (!menu_open && hovering) || self.first_tick {
             let snapshot = self.make_hover_snapshot();
             if hover_visible && let Some(hover) = &mut self.hover_win {
                 hover.refresh_if_visible(snapshot);
@@ -1614,6 +1899,10 @@ impl App {
     }
 
     fn on_hover(&mut self, _id: u32, x: i32, y: i32) {
+        if MENU_OPEN.load(Ordering::Relaxed) {
+            self.hide_hover();
+            return;
+        }
         let pt = shell::cursor_pos().unwrap_or(POINT { x, y });
         let now = now_ms();
         let was_hovering = now < self.hover_until;
@@ -1658,6 +1947,13 @@ impl App {
         self.last_inspect_toggle = unsafe { GetTickCount64() };
         if let Some(win) = self.inspect_win.as_mut() {
             win.show_tab(tab, self.theme != Theme::Light);
+        }
+    }
+
+    fn show_inspect_section(&mut self, section: crate::sys::inspect_win::NavSection, sub_idx: usize) {
+        self.last_inspect_toggle = unsafe { GetTickCount64() };
+        if let Some(win) = self.inspect_win.as_mut() {
+            win.show_section(section, sub_idx, self.theme != Theme::Light);
         }
     }
 
@@ -1763,6 +2059,84 @@ impl App {
             (None, None, None, None)
         };
 
+        let (net_wifi_ssid, net_wifi_signal, net_gw_rtt_ms, net_dns_rtt_ms) = if self.settings.hover_net_diag {
+            if let Some(rx) = self.net_diag_rx.as_ref()
+                && let Ok(snap) = rx.try_recv()
+            {
+                self.cached_net_diag = Some(snap);
+                self.net_diag_rx = None;
+            }
+            if self.net_diag_rx.is_none()
+                && (self.cached_net_diag.is_none() || now_ms.saturating_sub(self.last_net_diag_tick) >= 10_000)
+            {
+                self.last_net_diag_tick = now_ms;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.net_diag_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(nextm_metrics::sys::net_diag::run_net_diag());
+                });
+            }
+            if let Some(n) = &self.cached_net_diag {
+                (
+                    n.wifi.as_ref().map(|w| w.ssid.clone()),
+                    n.wifi.as_ref().map(|w| w.signal_pct),
+                    n.gateway_rtt_ms,
+                    n.dns_rtt_ms,
+                )
+            } else {
+                (None, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+        let (mic_apps, cam_apps) = if self.settings.hover_privacy {
+            if self.cached_privacy.is_none() || now_ms.saturating_sub(self.last_privacy_tick) >= 3_000 {
+                self.cached_privacy = Some(nextm_metrics::sys::privacy::scan_privacy_status());
+                self.last_privacy_tick = now_ms;
+            }
+            self.cached_privacy
+                .as_ref()
+                .map_or_else(|| (Vec::new(), Vec::new()), |p| (p.mic_apps.clone(), p.cam_apps.clone()))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let smart_drives = if self.settings.hover_smart {
+            if self.last_smart_tick == 0 || now_ms.saturating_sub(self.last_smart_tick) >= 60_000 {
+                let res = nextm_metrics::sys::smart::scan_nvme_smart();
+                self.cached_smart =
+                    res.drives.into_iter().map(|d| (d.drive_index, d.life_remaining_pct, d.temp_c)).collect();
+                self.last_smart_tick = now_ms;
+            }
+            self.cached_smart.clone()
+        } else {
+            Vec::new()
+        };
+
+        let (health_hung, health_leaks, health_orphans) = if self.settings.hover_health {
+            if self.last_health_tick == 0 || now_ms.saturating_sub(self.last_health_tick) >= 5_000 {
+                let hung = crate::sys::hung::scan_hung_windows().len();
+                let mut eng = nextm_metrics::sys::inspect_engine::InspectEngine::new();
+                let snap = eng.scan();
+                let mut leaks = 0usize;
+                let mut orphans = 0usize;
+                for p in &snap.processes {
+                    if p.gdi_objects > 500 || p.user_objects > 500 || p.handle_count > 5_000 {
+                        leaks += 1;
+                    }
+                    if p.is_orphan {
+                        orphans += 1;
+                    }
+                }
+                self.cached_health = (hung, leaks, orphans);
+                self.last_health_tick = now_ms;
+            }
+            self.cached_health
+        } else {
+            (0, 0, 0)
+        };
+
         HoverSnapshot {
             is_dark: self.theme != Theme::Light,
             is_it,
@@ -1775,6 +2149,20 @@ impl App {
             cpu_cores: self.cpu_per_core.clone(),
             cpu_throttled: self.cpu_throttled,
             cpu_mhz: self.cpu_mhz,
+            net_diag_active: self.settings.hover_net_diag,
+            net_wifi_ssid,
+            net_wifi_signal,
+            net_gw_rtt_ms,
+            net_dns_rtt_ms,
+            privacy_active: self.settings.hover_privacy,
+            mic_apps,
+            cam_apps,
+            smart_active: self.settings.hover_smart,
+            smart_drives,
+            health_active: self.settings.hover_health,
+            health_hung,
+            health_leaks,
+            health_orphans,
             ram_active: self.settings.is_metric_active(METRIC_RAM),
             ram_percent: self.percent_ram,
             ram_used_x10: self.ram_used_x10,
@@ -1830,6 +2218,7 @@ impl App {
         self.tray_temp_acpi = None;
         self.tray_temp_gpu = None;
         self.tray_temp_disk = None;
+        self.tray_clickpaste = None;
         self.tray_static = None;
         self.drawn_cpu = None;
         self.drawn_ram = None;
@@ -1854,6 +2243,7 @@ impl App {
         self.tray_temp_acpi = None;
         self.tray_temp_gpu = None;
         self.tray_temp_disk = None;
+        self.tray_clickpaste = None;
         self.tray_static = None;
         self.clear_drawn_cache();
         self.sync_tray_icons();
@@ -2352,6 +2742,187 @@ impl App {
                     wide.push(0);
                     crate::sys::shell::open_with_explorer(&wide);
                 }
+            }
+            CMD_CLICKPASTE_ICON => {
+                self.settings.icons ^= ICON_CLICKPASTE;
+                self.on_settings_modified();
+            }
+            CMD_CLICKPASTE_SPEED_CYCLE => {
+                self.settings.clickpaste_delay_ms = match self.settings.clickpaste_delay_ms {
+                    0 => 5,
+                    5 => 10,
+                    10 => 25,
+                    25 => 50,
+                    _ => 0,
+                };
+                self.save();
+            }
+            CMD_CLICKPASTE_START_DELAY_CYCLE => {
+                self.settings.clickpaste_start_delay_ms = match self.settings.clickpaste_start_delay_ms {
+                    200 => 300,
+                    300 => 500,
+                    500 => 1000,
+                    _ => 200,
+                };
+                self.save();
+            }
+            CMD_CLICKPASTE_NEWLINE_CYCLE => {
+                self.settings.clickpaste_newline_mode = (self.settings.clickpaste_newline_mode + 1) % 4;
+                self.save();
+            }
+            CMD_CLICKPASTE_TRIM => {
+                self.settings.clickpaste_trim_newline = !self.settings.clickpaste_trim_newline;
+                self.save();
+            }
+            CMD_CLICKPASTE_VK_FALLBACK => {
+                self.settings.clickpaste_vk_fallback = !self.settings.clickpaste_vk_fallback;
+                self.save();
+            }
+            CMD_CLICKPASTE_CLEAR_AFTER => {
+                self.settings.clickpaste_clear_after = !self.settings.clickpaste_clear_after;
+                self.save();
+            }
+            CMD_CLICKPASTE_TARGET => {
+                let cfg = crate::sys::clickpaste::ClickPasteConfig {
+                    char_delay_ms: self.settings.clickpaste_delay_ms,
+                    start_delay_ms: self.settings.clickpaste_start_delay_ms,
+                    newline_mode: crate::sys::clickpaste::NewlineMode::from_u32(self.settings.clickpaste_newline_mode),
+                    trim_trailing_newline: self.settings.clickpaste_trim_newline,
+                    vk_fallback: self.settings.clickpaste_vk_fallback,
+                    clear_clipboard_after: self.settings.clickpaste_clear_after,
+                    max_chars: self.settings.clickpaste_max_chars,
+                };
+                crate::sys::clickpaste::start_target_mode(cfg, core::ptr::eq(self.s, &strings::IT));
+            }
+            CMD_CLICKPASTE_COUNTDOWN => {
+                let cfg = crate::sys::clickpaste::ClickPasteConfig {
+                    char_delay_ms: self.settings.clickpaste_delay_ms,
+                    start_delay_ms: self.settings.clickpaste_start_delay_ms,
+                    newline_mode: crate::sys::clickpaste::NewlineMode::from_u32(self.settings.clickpaste_newline_mode),
+                    trim_trailing_newline: self.settings.clickpaste_trim_newline,
+                    vk_fallback: self.settings.clickpaste_vk_fallback,
+                    clear_clipboard_after: self.settings.clickpaste_clear_after,
+                    max_chars: self.settings.clickpaste_max_chars,
+                };
+                crate::sys::clickpaste::start_countdown(cfg, core::ptr::eq(self.s, &strings::IT), 3000);
+            }
+            CMD_TOOLS_OPEN => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Tools, 0);
+            }
+            CMD_CROSSHAIR_INSPECT => {
+                crate::sys::crosshair::start(move |hit| {
+                    if hit.pid != 0 {
+                        inspect_pid_from_crosshair(hit.pid);
+                    }
+                });
+            }
+            CMD_FLUSH_DNS => {
+                let ok = crate::sys::power_tools::flush_dns();
+                let is_it = core::ptr::eq(self.s, &strings::IT);
+                self.show_balloon_str(
+                    if ok {
+                        if is_it { "Cache DNS svuotata." } else { "DNS cache flushed." }
+                    } else if is_it {
+                        "Impossibile svuotare cache DNS."
+                    } else {
+                        "Failed to flush DNS cache."
+                    },
+                    Balloon::Alert,
+                );
+            }
+            CMD_COPY_LOCAL_IP => {
+                if let Some(ip) = crate::sys::power_tools::local_ipv4() {
+                    crate::sys::inspect_win::copy_to_clipboard(self.hwnd, &ip);
+                    self.show_balloon_str(&format!("IP: {ip}"), Balloon::Alert);
+                }
+            }
+            CMD_CAFFEINE_OFF => crate::sys::power_tools::set_caffeine(crate::sys::power_tools::CaffeineMode::Off),
+            CMD_CAFFEINE_30M => crate::sys::power_tools::set_caffeine(crate::sys::power_tools::CaffeineMode::Min30),
+            CMD_CAFFEINE_1H => crate::sys::power_tools::set_caffeine(crate::sys::power_tools::CaffeineMode::Hour1),
+            CMD_CAFFEINE_2H => crate::sys::power_tools::set_caffeine(crate::sys::power_tools::CaffeineMode::Hour2),
+            CMD_CAFFEINE_ALWAYS => crate::sys::power_tools::set_caffeine(crate::sys::power_tools::CaffeineMode::Always),
+            CMD_DIAG_OPEN => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 2);
+            }
+            CMD_NAV_PROCESSES => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Processes, 0);
+            }
+            CMD_NAV_NET_SOCKETS => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Network, 0);
+            }
+            CMD_NAV_NET_FEED => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Network, 1);
+            }
+            CMD_NAV_NET_IP => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Network, 2);
+            }
+            CMD_NAV_SYS_SERVICES => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 0);
+            }
+            CMD_NAV_SYS_STARTUP => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 1);
+            }
+            CMD_NAV_SYS_SMART => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 2);
+            }
+            CMD_NAV_SYS_PRIVACY => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 3);
+            }
+            CMD_NAV_SYS_EVENTS => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::System, 4);
+            }
+            CMD_NAV_TOOLS_CLICKPASTE => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Tools, 0);
+            }
+            CMD_NAV_TOOLS_CAFFEINE => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Tools, 1);
+            }
+            CMD_NAV_TOOLS_ACTIONS => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Tools, 2);
+            }
+            CMD_NAV_TOOLS_DIAG => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Tools, 3);
+            }
+            CMD_NAV_SETTINGS => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Settings, 0);
+            }
+            CMD_NAV_INFO => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Info, 0);
+            }
+            CMD_CROSSHAIR_SOCKETS => {
+                let owner_raw = self.hwnd as usize;
+                let is_dark = self.theme != Theme::Light;
+                let is_it = core::ptr::eq(self.s, &strings::IT);
+                crate::sys::crosshair::start(move |hit| {
+                    if hit.pid != 0 {
+                        crate::sys::inspect_win::open_detail_for_pid_tab(
+                            owner_raw as HWND,
+                            hit.pid,
+                            is_dark,
+                            is_it,
+                            true,
+                        );
+                    }
+                });
+            }
+            CMD_QUICK_SEARCH => {
+                self.show_inspect_section(crate::sys::inspect_win::NavSection::Search, 0);
+            }
+            CMD_HOVER_NET_DIAG => {
+                self.settings.hover_net_diag = !self.settings.hover_net_diag;
+                self.save();
+            }
+            CMD_HOVER_PRIVACY => {
+                self.settings.hover_privacy = !self.settings.hover_privacy;
+                self.save();
+            }
+            CMD_HOVER_SMART => {
+                self.settings.hover_smart = !self.settings.hover_smart;
+                self.save();
+            }
+            CMD_HOVER_HEALTH => {
+                self.settings.hover_health = !self.settings.hover_health;
+                self.save();
             }
             CMD_INTERVAL_1S | CMD_INTERVAL_2S | CMD_INTERVAL_5S => {
                 self.settings.interval_ms = match cmd {

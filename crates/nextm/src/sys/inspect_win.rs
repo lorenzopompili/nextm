@@ -19,22 +19,20 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{COLORREF, CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, ETO_CLIPPED, EndPaint, ExtTextOutW, FillRect, FrameRect, GetTextExtentPoint32W, HBRUSH,
-    HDC, HFONT, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
-    TextOutW,
+    HDC, HFONT, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    SetViewportOrgEx, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DrawIconEx, ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect,
@@ -119,19 +117,68 @@ pub enum InspectTab {
     Info,
 }
 
+/// Le 6 sezioni principali della sidebar hamburger (filosofia KISS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavSection {
+    Processes,
+    Network,
+    System,
+    Tools,
+    Settings,
+    Search,
+    Info,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetSubTab {
+    Sockets,
+    LiveFeed,
+    WifiPing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysSubTab {
+    Services,
+    Startup,
+    Smart,
+    Privacy,
+    Events,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolsSubTab {
+    ClickPaste,
+    Caffeine,
+    QuickActions,
+    Diagnostics,
+}
+
 #[derive(Clone, Debug)]
 struct ProcessRow {
     pid: u32,
+    ppid: u32,
+    session_id: u32,
     name: String,
     cpu_percent: f32,
     ws_bytes: u64,
     priv_bytes: u64,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
     threads: u32,
+    handle_count: u32,
+    gdi_objects: u32,
+    user_objects: u32,
     services_summary: String,
     sockets_count: usize,
     is_hung: bool,
     is_leak: bool,
     mem_delta_mb: i32,
+    is_handle_leak: bool,
+    handle_delta: i32,
+    gdi_delta: i32,
+    user_delta: i32,
+    is_orphan: bool,
+    dead_parent_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +229,8 @@ enum ProcItem {
         sockets_count: usize,
         is_hung: bool,
         is_leak: bool,
+        is_handle_leak: bool,
+        is_orphan: bool,
         is_expanded: bool,
     },
     Child {
@@ -299,11 +348,41 @@ impl Drop for InspectFonts {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SidebarEntry {
+    icon: &'static str,
+    it: &'static str,
+    en: &'static str,
+    section: NavSection,
+}
+
+const SIDEBAR_MAIN: &[SidebarEntry] = &[
+    SidebarEntry { icon: "P", it: "Processi", en: "Processes", section: NavSection::Processes },
+    SidebarEntry { icon: "R", it: "Rete", en: "Network", section: NavSection::Network },
+    SidebarEntry { icon: "S", it: "Sistema", en: "System", section: NavSection::System },
+    SidebarEntry { icon: "T", it: "Strumenti", en: "Tools", section: NavSection::Tools },
+];
+
+const SIDEBAR_BOTTOM: &[SidebarEntry] = &[
+    SidebarEntry { icon: "*", it: "Impostazioni", en: "Settings", section: NavSection::Settings },
+    SidebarEntry { icon: "/", it: "Cerca ovunque", en: "Search all", section: NavSection::Search },
+    SidebarEntry { icon: "i", it: "Info", en: "About", section: NavSection::Info },
+];
+
 struct InspectState {
     hwnd: HWND,
     search_edit: HWND,
     engine: InspectEngine,
     active_tab: InspectTab,
+    active_section: NavSection,
+    net_sub: NetSubTab,
+    sys_sub: SysSubTab,
+    tools_sub: ToolsSubTab,
+    inline: crate::sys::inline_panels::InlineState,
+    sub_tab_rects: Vec<(RECT, usize)>,
+    top_crosshair_rect: RECT,
+    table_info_open: bool,
+    table_info_rect: RECT,
     procs: Vec<ProcessRow>,
     proc_items: Vec<ProcItem>,
     group_procs: bool,
@@ -319,6 +398,9 @@ struct InspectState {
     hung_windows: Vec<crate::sys::hung::HungWindow>,
     hung_kill_rect: Option<(RECT, u32)>,
     proc_mem_history: BTreeMap<u32, Vec<u64>>,
+    proc_res_history: BTreeMap<u32, Vec<(u32, u32, u32)>>,
+    proc_services_map: BTreeMap<u32, Vec<nextm_metrics::inspect::ServiceInfo>>,
+    proc_sockets_map: BTreeMap<u32, Vec<nextm_metrics::inspect::SocketInfo>>,
     filter_text: String,
     selected_index: Option<usize>,
     selected_key: Option<SelectedKey>,
@@ -339,7 +421,11 @@ struct InspectState {
     hover_col_sep: Option<usize>,
     resizing_col: Option<(usize, i32, i32)>,
 
-    tab_rects: [RECT; 6],
+    sidebar_expanded: bool,
+    expanded_section: Option<NavSection>,
+    hamburger_rect: RECT,
+    nav_rects: Vec<(RECT, NavSection, Option<usize>)>,
+    hover_nav: Option<usize>,
     group_btn_rect: RECT,
     bottom_btn_rects: [RECT; 3],
 
@@ -382,8 +468,61 @@ impl InspectState {
     }
 
     #[inline]
+    pub fn sub_bar_height(&self) -> i32 {
+        0
+    }
+
+    #[inline]
+    pub fn active_inline_view(&self) -> crate::sys::inline_panels::InlineView {
+        use crate::sys::inline_panels::InlineView;
+        match self.active_section {
+            NavSection::Network => match self.net_sub {
+                NetSubTab::Sockets => InlineView::None,
+                NetSubTab::LiveFeed => InlineView::NetFeed,
+                NetSubTab::WifiPing => InlineView::NetWifi,
+            },
+            NavSection::System => match self.sys_sub {
+                SysSubTab::Services | SysSubTab::Startup => InlineView::None,
+                SysSubTab::Smart => InlineView::Smart,
+                SysSubTab::Privacy => InlineView::Privacy,
+                SysSubTab::Events => InlineView::Events,
+            },
+            NavSection::Tools => match self.tools_sub {
+                ToolsSubTab::ClickPaste => InlineView::ClickPaste,
+                ToolsSubTab::Caffeine => InlineView::Caffeine,
+                ToolsSubTab::QuickActions => InlineView::QuickActions,
+                ToolsSubTab::Diagnostics => InlineView::Diagnostics,
+            },
+            NavSection::Search => InlineView::Search,
+            _ => InlineView::None,
+        }
+    }
+
+    #[inline]
+    pub fn table_info_height(&self) -> i32 {
+        if self.table_info_open
+            && self.active_inline_view() == crate::sys::inline_panels::InlineView::None
+            && !matches!(self.active_tab, InspectTab::Settings | InspectTab::Info)
+        {
+            self.scale(46).max(40)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn table_content_top(&self) -> i32 {
+        self.top_bar_height() + self.sub_bar_height() + self.table_info_height()
+    }
+
+    #[inline]
     pub fn bottom_bar_height(&self) -> i32 {
         self.scale(42).max(38)
+    }
+
+    #[inline]
+    pub fn sidebar_width(&self) -> i32 {
+        if self.sidebar_expanded { self.scale(196) } else { self.scale(46) }
     }
 }
 
@@ -479,9 +618,15 @@ impl InspectState {
         // 1. Processi
         let current_pids: BTreeSet<u32> = snapshot.processes.iter().map(|p| p.pid).collect();
         self.proc_mem_history.retain(|pid, _| current_pids.contains(pid));
+        self.proc_res_history.retain(|pid, _| current_pids.contains(pid));
+        self.proc_services_map.clear();
+        self.proc_sockets_map.clear();
 
         self.procs.clear();
         for p in &snapshot.processes {
+            self.proc_services_map.insert(p.pid, p.services.clone());
+            self.proc_sockets_map.insert(p.pid, p.sockets.clone());
+
             let mut svc_summary = String::new();
             for (idx, svc) in p.services.iter().take(3).enumerate() {
                 if idx > 0 {
@@ -508,18 +653,50 @@ impl InspectState {
                 (false, 0)
             };
 
+            let res_hist = self.proc_res_history.entry(p.pid).or_default();
+            res_hist.push((p.handle_count, p.gdi_objects, p.user_objects));
+            if res_hist.len() > 10 {
+                res_hist.remove(0);
+            }
+            let (is_handle_leak, handle_delta, gdi_delta, user_delta) = if res_hist.len() >= 4 {
+                let first = res_hist[0];
+                let last = res_hist[res_hist.len() - 1];
+                let hd = last.0.saturating_sub(first.0) as i32;
+                let gd = last.1.saturating_sub(first.1) as i32;
+                let ud = last.2.saturating_sub(first.2) as i32;
+                let h_mono = res_hist.windows(2).all(|w| w[1].0 >= w[0].0) && hd >= 30;
+                let g_mono = res_hist.windows(2).all(|w| w[1].1 >= w[0].1) && gd >= 15;
+                let u_mono = res_hist.windows(2).all(|w| w[1].2 >= w[0].2) && ud >= 15;
+                (h_mono || g_mono || u_mono, hd, gd, ud)
+            } else {
+                (false, 0, 0, 0)
+            };
+
             self.procs.push(ProcessRow {
                 pid: p.pid,
+                ppid: p.ppid,
+                session_id: p.session_id,
                 name: p.name.clone(),
                 cpu_percent: p.cpu_percent,
                 ws_bytes: p.working_set_bytes,
                 priv_bytes: p.private_bytes,
+                io_read_bytes: p.io_read_bytes,
+                io_write_bytes: p.io_write_bytes,
                 threads: p.threads,
+                handle_count: p.handle_count,
+                gdi_objects: p.gdi_objects,
+                user_objects: p.user_objects,
                 services_summary: svc_summary,
                 sockets_count: p.sockets.len(),
                 is_hung,
                 is_leak,
                 mem_delta_mb,
+                is_handle_leak,
+                handle_delta,
+                gdi_delta,
+                user_delta,
+                is_orphan: p.is_orphan,
+                dead_parent_label: p.dead_parent_label.clone(),
             });
         }
 
@@ -812,7 +989,11 @@ impl InspectState {
                 let matches = if query.is_empty() {
                     true
                 } else if query == "leak" || query == "leak:" {
-                    p.is_leak
+                    p.is_leak || p.is_handle_leak
+                } else if query == "handle" || query == "handles" || query == "gdi" || query == "user" {
+                    p.is_handle_leak
+                } else if query == "orphan" || query == "orfano" || query == "orfani" {
+                    p.is_orphan
                 } else if query == "hung" || query == "bloccato" || query == "bloccati" {
                     p.is_hung
                 } else {
@@ -872,7 +1053,13 @@ impl InspectState {
                     return true;
                 }
                 if query == "leak" || query == "leak:" {
-                    return g.indices.iter().any(|&idx| self.procs[idx].is_leak);
+                    return g.indices.iter().any(|&idx| self.procs[idx].is_leak || self.procs[idx].is_handle_leak);
+                }
+                if query == "handle" || query == "handles" || query == "gdi" || query == "user" {
+                    return g.indices.iter().any(|&idx| self.procs[idx].is_handle_leak);
+                }
+                if query == "orphan" || query == "orfano" || query == "orfani" {
+                    return g.indices.iter().any(|&idx| self.procs[idx].is_orphan);
                 }
                 if query == "hung" || query == "bloccato" || query == "bloccati" {
                     return g.indices.iter().any(|&idx| self.procs[idx].is_hung);
@@ -964,6 +1151,8 @@ impl InspectState {
                 let svc_summary = g.services.join(", ");
                 let has_hung = g.indices.iter().any(|&idx| self.procs[idx].is_hung);
                 let has_leak = g.indices.iter().any(|&idx| self.procs[idx].is_leak);
+                let has_handle_leak = g.indices.iter().any(|&idx| self.procs[idx].is_handle_leak);
+                let has_orphan = g.indices.iter().any(|&idx| self.procs[idx].is_orphan);
                 self.proc_items.push(ProcItem::Group {
                     name: g.name.clone(),
                     pids: g.pids,
@@ -976,6 +1165,8 @@ impl InspectState {
                     sockets_count: g.total_sockets,
                     is_hung: has_hung,
                     is_leak: has_leak,
+                    is_handle_leak: has_handle_leak,
+                    is_orphan: has_orphan,
                     is_expanded,
                 });
                 if is_expanded {
@@ -993,7 +1184,10 @@ impl InspectState {
 
         if !self.group_sockets {
             for (idx, s) in self.sockets.iter().enumerate() {
+                let port_match =
+                    query.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).is_some_and(|p| s.raw_local_port == p);
                 if query.is_empty()
+                    || port_match
                     || contains_ignore_ascii_case(&s.proc_name, &query)
                     || pid_contains(s.pid, &query)
                     || s.local_addr.contains(&query)
@@ -1047,7 +1241,12 @@ impl InspectState {
                 }
                 for &idx in &g.indices {
                     let s = &self.sockets[idx];
-                    if pid_contains(s.pid, &query)
+                    let port_match = query
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .is_some_and(|p| s.raw_local_port == p);
+                    if port_match
+                        || pid_contains(s.pid, &query)
                         || s.local_addr.contains(&query)
                         || s.remote_addr.contains(&query)
                         || contains_ignore_ascii_case(s.state, &query)
@@ -1391,6 +1590,99 @@ impl InspectState {
         }
     }
 
+    fn selected_single_pid(&self) -> Option<u32> {
+        let sel = self.selected_index?;
+        match self.proc_items.get(sel)? {
+            ProcItem::Child { proc_idx } | ProcItem::Single { proc_idx } => self.procs.get(*proc_idx).map(|p| p.pid),
+            ProcItem::Group { pids, .. } => pids.first().copied(),
+        }
+    }
+
+    fn build_detail_context(
+        &self,
+        pid: u32,
+    ) -> Option<(crate::sys::proc_detail_win::ProcessDetailContext, bool, bool)> {
+        let p = self.procs.iter().find(|r| r.pid == pid)?;
+        let parent_label = if let Some(lbl) = &p.dead_parent_label {
+            if self.is_italian() {
+                format!("Orfano — lanciato da {lbl}")
+            } else {
+                format!("Orphan — spawned by {lbl}")
+            }
+        } else if p.is_orphan {
+            if self.is_italian() {
+                format!("Orfano (PPID {} terminato)", p.ppid)
+            } else {
+                format!("Orphan (PPID {} exited)", p.ppid)
+            }
+        } else if let Some(parent) = self.procs.iter().find(|r| r.pid == p.ppid) {
+            format!("{} (PID {})", parent.name, parent.pid)
+        } else {
+            format!("PID {}", p.ppid)
+        };
+        let ctx = crate::sys::proc_detail_win::ProcessDetailContext {
+            pid: p.pid,
+            name: p.name.clone(),
+            parent_label,
+            is_orphan: p.is_orphan,
+            session_id: p.session_id,
+            working_set_bytes: p.ws_bytes,
+            private_bytes: p.priv_bytes,
+            handle_count: p.handle_count,
+            gdi_objects: p.gdi_objects,
+            user_objects: p.user_objects,
+            io_read_bytes: p.io_read_bytes,
+            io_write_bytes: p.io_write_bytes,
+            services: self.proc_services_map.get(&pid).cloned().unwrap_or_default(),
+            sockets: self.proc_sockets_map.get(&pid).cloned().unwrap_or_default(),
+            all_procs: self.engine.last_processes().to_vec(),
+        };
+        Some((ctx, self.is_dark, self.is_italian()))
+    }
+
+    fn kill_tree_selected(&mut self) {
+        if self.active_tab != InspectTab::Processes {
+            return;
+        }
+        let Some(pid) = self.selected_single_pid() else { return };
+        let (ok, fail) = self.engine.kill_tree(pid);
+        let is_it = self.is_italian();
+        self.set_status(if is_it {
+            format!("Kill albero PID {pid}: {ok} terminati, {fail} falliti")
+        } else {
+            format!("Kill tree PID {pid}: {ok} terminated, {fail} failed")
+        });
+        self.reload_data();
+    }
+
+    fn suspend_tree_selected(&mut self) {
+        if self.active_tab != InspectTab::Processes {
+            return;
+        }
+        let Some(pid) = self.selected_single_pid() else { return };
+        let (ok, fail) = self.engine.suspend_tree(pid);
+        let is_it = self.is_italian();
+        self.set_status(if is_it {
+            format!("Sospesi {ok} nell'albero di {pid} ({fail} falliti)")
+        } else {
+            format!("Suspended {ok} in tree of {pid} ({fail} failed)")
+        });
+    }
+
+    fn resume_tree_selected(&mut self) {
+        if self.active_tab != InspectTab::Processes {
+            return;
+        }
+        let Some(pid) = self.selected_single_pid() else { return };
+        let (ok, fail) = self.engine.resume_tree(pid);
+        let is_it = self.is_italian();
+        self.set_status(if is_it {
+            format!("Ripresi {ok} nell'albero di {pid} ({fail} falliti)")
+        } else {
+            format!("Resumed {ok} in tree of {pid} ({fail} failed)")
+        });
+    }
+
     fn open_location_selected(&mut self) {
         if self.active_tab != InspectTab::Processes {
             return;
@@ -1708,11 +2000,28 @@ impl InspectState {
     /// Cambia scheda attiva e restituisce `(search_edit, visible)` da applicare dopo aver
     /// rilasciato il borrow su `STATE`, evitando rientranze sincrone da `ShowWindow`.
     fn set_active_tab(&mut self, tab: InspectTab) -> Option<(HWND, bool)> {
+        let show_search = tab != InspectTab::Info && tab != InspectTab::Settings;
+        self.active_section = match tab {
+            InspectTab::Processes => NavSection::Processes,
+            InspectTab::Sockets => {
+                self.net_sub = NetSubTab::Sockets;
+                NavSection::Network
+            }
+            InspectTab::Services => {
+                self.sys_sub = SysSubTab::Services;
+                NavSection::System
+            }
+            InspectTab::Startup => {
+                self.sys_sub = SysSubTab::Startup;
+                NavSection::System
+            }
+            InspectTab::Settings => NavSection::Settings,
+            InspectTab::Info => NavSection::Info,
+        };
         if self.active_tab == tab {
-            return None;
+            return Some((self.search_edit, show_search));
         }
         self.active_tab = tab;
-        let show_search = tab != InspectTab::Info && tab != InspectTab::Settings;
         self.sort_col = match tab {
             InspectTab::Processes => 2,
             _ => 0,
@@ -1730,6 +2039,108 @@ impl InspectState {
         Some((self.search_edit, show_search))
     }
 
+    fn set_section_and_sub(&mut self, section: NavSection, sub_idx: usize, hwnd: HWND) -> Option<(HWND, bool)> {
+        use crate::sys::inline_panels::InlineView;
+        self.active_section = section;
+        match section {
+            NavSection::Processes => {
+                self.expanded_section = None;
+                self.set_active_tab(InspectTab::Processes)
+            }
+            NavSection::Settings => {
+                self.expanded_section = None;
+                self.set_active_tab(InspectTab::Settings)
+            }
+            NavSection::Search => {
+                self.expanded_section = None;
+                self.table_info_open = false;
+                self.active_tab = InspectTab::Processes;
+                let is_it = self.is_italian();
+                self.inline.on_enter(InlineView::Search, hwnd, is_it);
+                Some((self.search_edit, false))
+            }
+            NavSection::Info => {
+                self.expanded_section = None;
+                self.set_active_tab(InspectTab::Info)
+            }
+            NavSection::Network => {
+                self.expanded_section = Some(NavSection::Network);
+                self.net_sub = match sub_idx {
+                    1 => NetSubTab::LiveFeed,
+                    2 => NetSubTab::WifiPing,
+                    _ => NetSubTab::Sockets,
+                };
+                match self.net_sub {
+                    NetSubTab::Sockets => self.set_active_tab(InspectTab::Sockets),
+                    NetSubTab::LiveFeed => {
+                        self.table_info_open = false;
+                        self.active_tab = InspectTab::Sockets;
+                        let is_it = self.is_italian();
+                        self.inline.on_enter(InlineView::NetFeed, hwnd, is_it);
+                        Some((self.search_edit, false))
+                    }
+                    NetSubTab::WifiPing => {
+                        self.table_info_open = false;
+                        self.active_tab = InspectTab::Sockets;
+                        let is_it = self.is_italian();
+                        self.inline.on_enter(InlineView::NetWifi, hwnd, is_it);
+                        Some((self.search_edit, false))
+                    }
+                }
+            }
+            NavSection::System => {
+                self.expanded_section = Some(NavSection::System);
+                self.sys_sub = match sub_idx {
+                    1 => SysSubTab::Startup,
+                    2 => SysSubTab::Smart,
+                    3 => SysSubTab::Privacy,
+                    4 => SysSubTab::Events,
+                    _ => SysSubTab::Services,
+                };
+                match self.sys_sub {
+                    SysSubTab::Services => self.set_active_tab(InspectTab::Services),
+                    SysSubTab::Startup => self.set_active_tab(InspectTab::Startup),
+                    SysSubTab::Smart => {
+                        self.table_info_open = false;
+                        self.active_tab = InspectTab::Services;
+                        let is_it = self.is_italian();
+                        self.inline.on_enter(InlineView::Smart, hwnd, is_it);
+                        Some((self.search_edit, false))
+                    }
+                    SysSubTab::Privacy => {
+                        self.table_info_open = false;
+                        self.active_tab = InspectTab::Services;
+                        let is_it = self.is_italian();
+                        self.inline.on_enter(InlineView::Privacy, hwnd, is_it);
+                        Some((self.search_edit, false))
+                    }
+                    SysSubTab::Events => {
+                        self.table_info_open = false;
+                        self.active_tab = InspectTab::Services;
+                        let is_it = self.is_italian();
+                        self.inline.on_enter(InlineView::Events, hwnd, is_it);
+                        Some((self.search_edit, false))
+                    }
+                }
+            }
+            NavSection::Tools => {
+                self.expanded_section = Some(NavSection::Tools);
+                self.table_info_open = false;
+                self.active_tab = InspectTab::Processes;
+                self.tools_sub = match sub_idx {
+                    1 => ToolsSubTab::Caffeine,
+                    2 => ToolsSubTab::QuickActions,
+                    3 => ToolsSubTab::Diagnostics,
+                    _ => ToolsSubTab::ClickPaste,
+                };
+                let iv = self.active_inline_view();
+                let is_it = self.is_italian();
+                self.inline.on_enter(iv, hwnd, is_it);
+                Some((self.search_edit, false))
+            }
+        }
+    }
+
     fn client_dimensions(&self) -> (i32, i32) {
         let mut rc: RECT = unsafe { zeroed() };
         unsafe { GetClientRect(self.hwnd, &mut rc) };
@@ -1737,10 +2148,10 @@ impl InspectState {
     }
 
     fn max_scroll_y(&self, h: i32) -> i32 {
-        let top_h = self.top_bar_height();
+        let content_top = self.table_content_top();
         let hdr_h = self.header_height();
         let btm_h = self.bottom_bar_height();
-        let viewport_h = (h - top_h - hdr_h - btm_h).max(0);
+        let viewport_h = (h - content_top - hdr_h - btm_h).max(0);
         let content_h = self.row_count() as i32 * self.row_height();
         (content_h - viewport_h).max(0)
     }
@@ -1892,7 +2303,60 @@ fn find_col_sep(bounds: &[(i32, i32)], x: i32) -> Option<usize> {
     None
 }
 
-fn format_bytes(bytes: u64) -> String {
+fn resource_leak_badge(p: &ProcessRow) -> String {
+    if p.gdi_delta >= 15 {
+        format!("⚠️ GDI +{}", p.gdi_delta)
+    } else if p.user_delta >= 15 {
+        format!("⚠️ USER +{}", p.user_delta)
+    } else {
+        format!("⚠️ Handle +{}", p.handle_delta)
+    }
+}
+
+/// Apre la finestra di dettaglio processo per un `pid` specifico (es. dal Mirino Window→Processo).
+pub fn open_detail_for_pid(owner: HWND, pid: u32, is_dark: bool, is_it: bool) {
+    open_detail_for_pid_tab(owner, pid, is_dark, is_it, false);
+}
+
+/// Come `open_detail_for_pid`, ma quando `open_sockets` è `true` atterra direttamente su **Servizi & Socket**.
+pub fn open_detail_for_pid_tab(owner: HWND, pid: u32, is_dark: bool, is_it: bool, open_sockets: bool) {
+    let mut engine = InspectEngine::new();
+    let snap = engine.scan();
+    let Some(p) = snap.processes.iter().find(|r| r.pid == pid) else {
+        return;
+    };
+    let parent_label = if let Some(lbl) = &p.dead_parent_label {
+        if is_it { format!("Orfano — lanciato da {lbl}") } else { format!("Orphan — spawned by {lbl}") }
+    } else if let Some(parent) = snap.processes.iter().find(|r| r.pid == p.ppid) {
+        format!("{} (PID {})", parent.name, parent.pid)
+    } else {
+        format!("PID {}", p.ppid)
+    };
+    let ctx = crate::sys::proc_detail_win::ProcessDetailContext {
+        pid: p.pid,
+        name: p.name.clone(),
+        parent_label,
+        is_orphan: p.is_orphan,
+        session_id: p.session_id,
+        working_set_bytes: p.working_set_bytes,
+        private_bytes: p.private_bytes,
+        handle_count: p.handle_count,
+        gdi_objects: p.gdi_objects,
+        user_objects: p.user_objects,
+        io_read_bytes: p.io_read_bytes,
+        io_write_bytes: p.io_write_bytes,
+        services: p.services.clone(),
+        sockets: p.sockets.clone(),
+        all_procs: engine.last_processes().to_vec(),
+    };
+    if open_sockets {
+        crate::sys::proc_detail_win::show_for_process_sockets(owner, ctx, is_dark, is_it);
+    } else {
+        crate::sys::proc_detail_win::show_for_process(owner, ctx, is_dark, is_it);
+    }
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     } else if bytes >= 1024 * 1024 {
@@ -2001,6 +2465,15 @@ impl InspectWindow {
                 search_edit,
                 engine: InspectEngine::new(),
                 active_tab: InspectTab::Processes,
+                active_section: NavSection::Processes,
+                net_sub: NetSubTab::Sockets,
+                sys_sub: SysSubTab::Services,
+                tools_sub: ToolsSubTab::ClickPaste,
+                inline: crate::sys::inline_panels::InlineState::default(),
+                sub_tab_rects: Vec::new(),
+                top_crosshair_rect: zeroed(),
+                table_info_open: false,
+                table_info_rect: zeroed(),
                 procs: Vec::new(),
                 proc_items: Vec::new(),
                 group_procs: true,
@@ -2016,6 +2489,9 @@ impl InspectWindow {
                 hung_windows: Vec::new(),
                 hung_kill_rect: None,
                 proc_mem_history: BTreeMap::new(),
+                proc_res_history: BTreeMap::new(),
+                proc_services_map: BTreeMap::new(),
+                proc_sockets_map: BTreeMap::new(),
                 filter_text: String::new(),
                 selected_index: None,
                 selected_key: None,
@@ -2034,7 +2510,11 @@ impl InspectWindow {
                 col_widths_startup: [230, 180, 115, 145],
                 hover_col_sep: None,
                 resizing_col: None,
-                tab_rects: [zeroed(); 6],
+                sidebar_expanded: true,
+                expanded_section: None,
+                hamburger_rect: zeroed(),
+                nav_rects: Vec::new(),
+                hover_nav: None,
                 group_btn_rect: zeroed(),
                 bottom_btn_rects: [zeroed(); 3],
                 is_dragging_scrollbar: false,
@@ -2059,7 +2539,7 @@ impl InspectWindow {
                 }
             });
 
-            apply_dwm_styling(hwnd, true);
+            crate::sys::ui_theme::apply_dwm_styling(hwnd, true);
 
             Some(InspectWindow { hwnd })
         }
@@ -2098,6 +2578,21 @@ impl InspectWindow {
         self.present_window(is_dark);
     }
 
+    pub fn show_section(&mut self, section: NavSection, sub_idx: usize, is_dark: bool) {
+        let hwnd = self.hwnd;
+        let pending_vis = with_state_mut(|st| {
+            st.is_dark = is_dark;
+            let vis = st.set_section_and_sub(section, sub_idx, hwnd);
+            st.reload_data();
+            vis
+        })
+        .flatten();
+        if let Some((edit, visible)) = pending_vis {
+            sync_search_edit_visibility(edit, visible);
+        }
+        self.present_window(is_dark);
+    }
+
     pub fn on_display_change(&mut self) {
         if self.is_visible() {
             unsafe {
@@ -2117,7 +2612,7 @@ impl InspectWindow {
     fn present_window(&mut self, is_dark: bool) {
         unsafe {
             sync_inspect_bounds_and_dpi(self.hwnd, true);
-            apply_dwm_styling(self.hwnd, is_dark);
+            crate::sys::ui_theme::apply_dwm_styling(self.hwnd, is_dark);
             ShowWindow(self.hwnd, SW_RESTORE);
             ShowWindow(self.hwnd, SW_SHOW);
             SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, 0x0001 | 0x0002); // SWP_NOSIZE | SWP_NOMOVE
@@ -2150,6 +2645,7 @@ impl InspectWindow {
     pub fn update_strings(&mut self, s: &'static Strings) {
         let search_edit = with_state_mut(|st| {
             st.s = s;
+            st.inline.invalidate_search_lang();
             st.reload_data();
             if st.active_tab == InspectTab::Startup {
                 st.reload_startup();
@@ -2184,23 +2680,6 @@ impl Drop for InspectWindow {
     }
 }
 
-unsafe fn apply_dwm_styling(hwnd: HWND, is_dark: bool) {
-    let dwm = LoadLibraryExW(wide!("dwmapi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if dwm.is_null() {
-        return;
-    }
-    let p = GetProcAddress(dwm, c"DwmSetWindowAttribute".as_ptr().cast());
-    if let Some(set_attr) = p {
-        type FnDwmSetWindowAttribute = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
-        let set_attr: FnDwmSetWindowAttribute = core::mem::transmute(set_attr);
-        let corner: u32 = 2; // DWMWCP_ROUND
-        set_attr(hwnd, 33, (&raw const corner).cast(), size_of::<u32>() as u32);
-        let dark: u32 = if is_dark { 1 } else { 0 };
-        set_attr(hwnd, 20, (&raw const dark).cast(), size_of::<u32>() as u32);
-    }
-    FreeLibrary(dwm);
-}
-
 fn target_inspect_size(dpi: u32, work: RECT) -> (i32, i32) {
     let work_w = (work.right - work.left).max(400);
     let work_h = (work.bottom - work.top).max(320);
@@ -2216,6 +2695,7 @@ fn prepare_inspect_dpi(hwnd: HWND, st: &mut InspectState, new_dpi: u32) -> (HWND
     let new_dpi = new_dpi.max(96);
     st.dpi = new_dpi;
     unsafe { st.fonts.update_dpi(new_dpi) };
+    st.inline.update_font(st.fonts.body);
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(hwnd, &mut rc) };
     let w = rc.right;
@@ -2362,14 +2842,57 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     st.apply_filter();
                 });
                 InvalidateRect(hwnd, null(), 0);
+            } else if id == crate::sys::inline_panels::IDC_QS_EDIT as u32 && code == 0x0300 {
+                with_state_mut(|st| {
+                    let is_it = st.is_italian();
+                    st.inline.on_search_edit_changed(is_it);
+                });
+                InvalidateRect(hwnd, null(), 0);
             }
+            0
+        }
+        crate::sys::inline_panels::WM_INLINE_SEARCH_KEY => {
+            let mut pending_nav = None;
+            let mut pending_edit_vis = None;
+            with_state_mut(|st| {
+                st.inline.on_search_key(wparam);
+                if let Some(tgt) = st.inline.take_pending_target() {
+                    match tgt {
+                        crate::sys::quick_search::HitTarget::Process(pid) if pid != 0 => {
+                            pending_nav = st.build_detail_context(pid);
+                        }
+                        crate::sys::quick_search::HitTarget::Process(_) => {}
+                        crate::sys::quick_search::HitTarget::Section(sec, sub) => {
+                            pending_edit_vis = st.set_section_and_sub(sec, sub, hwnd);
+                        }
+                    }
+                }
+            });
+            if let Some((edit, visible)) = pending_edit_vis {
+                sync_search_edit_visibility(edit, visible);
+            }
+            if let Some((ctx, is_dark, is_it)) = pending_nav {
+                crate::sys::proc_detail_win::show_for_process(hwnd, ctx, is_dark, is_it);
+            }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH {
-                with_state_mut(InspectState::reload_data);
+                with_state_mut(|st| {
+                    if st.active_inline_view() == crate::sys::inline_panels::InlineView::NetFeed {
+                        st.inline.tick_feed();
+                    } else if st.active_inline_view() == crate::sys::inline_panels::InlineView::None {
+                        st.reload_data();
+                    }
+                });
                 InvalidateRect(hwnd, null(), 0);
             }
+            0
+        }
+        crate::sys::inline_panels::WM_INLINE_ASYNC => {
+            with_state_mut(|st| st.inline.on_async_ready());
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEWHEEL => {
@@ -2377,9 +2900,17 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let mut rc: RECT = unsafe { zeroed() };
             unsafe { GetClientRect(hwnd, &mut rc) };
             with_state_mut(|st| {
-                let line_h = st.row_height();
-                let max_s = st.max_scroll_y(rc.bottom);
-                st.scroll_y = (st.scroll_y - (delta / 120) * line_h * 3).clamp(0, max_s);
+                let iv = st.active_inline_view();
+                if iv != crate::sys::inline_panels::InlineView::None {
+                    let content_top = st.top_bar_height() + st.sub_bar_height();
+                    let view_h = (rc.bottom - content_top - st.bottom_bar_height()).max(1);
+                    let line_h = st.scale(21).max(19);
+                    st.inline.scroll(iv, -(delta / 120) * line_h * 3, view_h, line_h);
+                } else {
+                    let line_h = st.row_height();
+                    let max_s = st.max_scroll_y(rc.bottom);
+                    st.scroll_y = (st.scroll_y - (delta / 120) * line_h * 3).clamp(0, max_s);
+                }
             });
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
@@ -2416,17 +2947,18 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let hit_test = (lparam & 0xFFFF) as u32;
             if hit_test == HTCLIENT {
                 let cursor = with_state(|st| {
-                    let top_h = st.top_bar_height();
+                    let content_top = st.table_content_top();
                     let hdr_h = st.header_height();
                     if st.resizing_col.is_some()
-                        || (st.active_tab != InspectTab::Info
+                        || (st.active_inline_view() == crate::sys::inline_panels::InlineView::None
+                            && st.active_tab != InspectTab::Info
                             && st.active_tab != InspectTab::Settings
-                            && (top_h..top_h + hdr_h).contains(&st.last_mouse_y)
+                            && (content_top..content_top + hdr_h).contains(&st.last_mouse_y)
                             && st.hover_col_sep.is_some())
                     {
                         IDC_SIZEWE
                     } else if st.active_tab == InspectTab::Info {
-                        let x = st.last_mouse_x;
+                        let x = st.last_mouse_x - st.sidebar_width();
                         let y = st.last_mouse_y;
                         if ((st.info_author_rect.left..=st.info_author_rect.right).contains(&x)
                             && (st.info_author_rect.top..=st.info_author_rect.bottom).contains(&y))
@@ -2469,6 +3001,7 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             0
         }
         WM_CLOSE => {
+            crate::sys::ui_hint::hide();
             KillTimer(hwnd, TIMER_REFRESH);
             ShowWindow(hwnd, SW_HIDE);
             with_state_mut(InspectState::release_memory);
@@ -2478,7 +3011,7 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     }
 }
 
-fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+pub(crate) fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
@@ -2527,6 +3060,7 @@ fn open_process_file_location(pid: u32) -> bool {
 }
 
 fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
+    crate::sys::ui_hint::hide();
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(hwnd, &mut rc) };
     let w = rc.right;
@@ -2534,21 +3068,92 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
 
     let mut needs_repaint = false;
     let mut pending_edit_vis: Option<(HWND, bool)> = None;
+    let mut pending_crosshair: Option<(bool, bool, bool)> = None;
+    let mut pending_detail: Option<(crate::sys::proc_detail_win::ProcessDetailContext, bool, bool)> = None;
 
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
 
+        // 0. Gestione click sulla Sidebar hamburger a sinistra
+        let sidebar_w = st.sidebar_width();
+        if x < sidebar_w {
+            let hr = &st.hamburger_rect;
+            if (hr.left..hr.right).contains(&x) && (hr.top..hr.bottom).contains(&y) {
+                st.sidebar_expanded = !st.sidebar_expanded;
+                needs_repaint = true;
+                return;
+            }
+            if let Some((_, section, sub_opt)) =
+                st.nav_rects.iter().find(|(r, _, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+            {
+                let section = *section;
+                let sub_opt = *sub_opt;
+                if let Some(sub_idx) = sub_opt {
+                    pending_edit_vis = st.set_section_and_sub(section, sub_idx, hwnd);
+                } else if matches!(section, NavSection::Network | NavSection::System | NavSection::Tools) {
+                    if !st.sidebar_expanded {
+                        st.sidebar_expanded = true;
+                        let cur_sub = match section {
+                            NavSection::Network => st.net_sub as usize,
+                            NavSection::System => st.sys_sub as usize,
+                            NavSection::Tools => st.tools_sub as usize,
+                            _ => 0,
+                        };
+                        pending_edit_vis = st.set_section_and_sub(section, cur_sub, hwnd);
+                    } else if st.expanded_section == Some(section) && st.active_section == section {
+                        st.expanded_section = None;
+                    } else {
+                        let cur_sub = match section {
+                            NavSection::Network => st.net_sub as usize,
+                            NavSection::System => st.sys_sub as usize,
+                            NavSection::Tools => st.tools_sub as usize,
+                            _ => 0,
+                        };
+                        pending_edit_vis = st.set_section_and_sub(section, cur_sub, hwnd);
+                    }
+                } else {
+                    pending_edit_vis = st.set_section_and_sub(section, 0, hwnd);
+                }
+                needs_repaint = true;
+            }
+            return;
+        }
+        let x = x - sidebar_w;
+        let w = (w - sidebar_w).max(320);
+
         let top_h = st.top_bar_height();
+        let sub_h = st.sub_bar_height();
+        let bar_bottom = top_h + sub_h;
+        let content_top = st.table_content_top();
         let hdr_h = st.header_height();
         let btm_h = st.bottom_bar_height();
         let row_h = st.row_height();
-        let table_top = top_h + hdr_h;
+        let table_top = content_top + hdr_h;
         let table_bottom = h - btm_h;
         let sb_reserve = st.scale(20);
+        let inline_view = st.active_inline_view();
 
-        // 1. Click sulle Tab o sul pulsante Raggruppa in alto (y: 0..top_h)
+        // 0b. Click sul pulsante "? Info" delle viste tabella
+        let ir = &st.table_info_rect;
+        if ir.right > ir.left && (ir.left..ir.right).contains(&x) && (ir.top..ir.bottom).contains(&y) {
+            st.table_info_open = !st.table_info_open;
+            needs_repaint = true;
+            return;
+        }
+
+        // 1. Click nella top bar (y: 0..top_h)
         if (0..top_h).contains(&y) {
+            let show_crosshair = st.active_section == NavSection::Processes
+                || (st.active_section == NavSection::Network && st.net_sub == NetSubTab::Sockets);
+            if show_crosshair {
+                let cr = &st.top_crosshair_rect;
+                if cr.right > cr.left && (cr.left..cr.right).contains(&x) && (cr.top..cr.bottom).contains(&y) {
+                    let open_sockets = st.active_section == NavSection::Network;
+                    pending_crosshair = Some((open_sockets, st.is_dark, st.is_italian()));
+                    return;
+                }
+            }
             if let Some((rect, pid)) = st.hung_kill_rect
                 && (rect.left..rect.right).contains(&x)
                 && (rect.top..rect.bottom).contains(&y)
@@ -2569,6 +3174,7 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
 
             let gr = &st.group_btn_rect;
             if gr.left > 0
+                && inline_view == crate::sys::inline_panels::InlineView::None
                 && (st.active_tab == InspectTab::Processes || st.active_tab == InspectTab::Sockets)
                 && (gr.left..gr.right).contains(&x)
                 && (gr.top..gr.bottom).contains(&y)
@@ -2585,26 +3191,53 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
 
-            for (idx, r) in st.tab_rects.iter().enumerate() {
-                if (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) {
-                    pending_edit_vis = match idx {
-                        0 => st.set_active_tab(InspectTab::Processes),
-                        1 => st.set_active_tab(InspectTab::Sockets),
-                        2 => st.set_active_tab(InspectTab::Services),
-                        3 => st.set_active_tab(InspectTab::Startup),
-                        4 => st.set_active_tab(InspectTab::Settings),
-                        5 => st.set_active_tab(InspectTab::Info),
-                        _ => None,
-                    };
-                    needs_repaint = true;
-                    return;
-                }
+            return;
+        }
+
+        // 1b. Click sulle pillole della sotto-barra (y: top_h..bar_bottom)
+        if sub_h > 0 && (top_h..bar_bottom).contains(&y) {
+            if let Some((_, sub_idx)) =
+                st.sub_tab_rects.iter().find(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+            {
+                let section = st.active_section;
+                let sub_idx = *sub_idx;
+                pending_edit_vis = st.set_section_and_sub(section, sub_idx, hwnd);
+                needs_repaint = true;
             }
             return;
         }
 
-        // 2. Click sulle colonne dell'header della tabella (y: top_h..table_top)
-        if st.active_tab != InspectTab::Info && st.active_tab != InspectTab::Settings && (top_h..table_top).contains(&y)
+        // 1c. Pannello inline attivo (zero finestre popup extra!)
+        if inline_view != crate::sys::inline_panels::InlineView::None && (bar_bottom..table_bottom).contains(&y) {
+            if st.inline.on_scrollbar_down(x, y) {
+                unsafe { SetCapture(hwnd) };
+                needs_repaint = true;
+                return;
+            }
+            let query = st.filter_text.clone();
+            let is_it = st.is_italian();
+            if st.inline.handle_click(hwnd, x, y, inline_view, &query, is_it) {
+                if let Some(tgt) = st.inline.take_pending_target() {
+                    match tgt {
+                        crate::sys::quick_search::HitTarget::Process(pid) if pid != 0 => {
+                            pending_detail = st.build_detail_context(pid);
+                        }
+                        crate::sys::quick_search::HitTarget::Process(_) => {}
+                        crate::sys::quick_search::HitTarget::Section(sec, sub) => {
+                            pending_edit_vis = st.set_section_and_sub(sec, sub, hwnd);
+                        }
+                    }
+                }
+                needs_repaint = true;
+            }
+            return;
+        }
+
+        // 2. Click sulle colonne dell'header della tabella (y: content_top..table_top)
+        if inline_view == crate::sys::inline_panels::InlineView::None
+            && st.active_tab != InspectTab::Info
+            && st.active_tab != InspectTab::Settings
+            && (content_top..table_top).contains(&y)
         {
             let bounds = st.col_bounds(w);
             if let Some(sep_idx) = find_col_sep(&bounds, x) {
@@ -2856,6 +3489,21 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
     });
 
+    if let Some((open_sockets, is_dark, is_it)) = pending_crosshair {
+        if open_sockets {
+            let owner_raw = hwnd as usize;
+            crate::sys::crosshair::start(move |hit| {
+                if hit.pid != 0 {
+                    open_detail_for_pid_tab(owner_raw as HWND, hit.pid, is_dark, is_it, true);
+                }
+            });
+        } else {
+            crate::app::execute_command(crate::app::CMD_CROSSHAIR_INSPECT);
+        }
+    }
+    if let Some((ctx, is_dark, is_it)) = pending_detail {
+        crate::sys::proc_detail_win::show_for_process(hwnd, ctx, is_dark, is_it);
+    }
     if let Some((edit, visible)) = pending_edit_vis {
         sync_search_edit_visibility(edit, visible);
     }
@@ -2864,31 +3512,41 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
+fn on_mouse_dblclk(hwnd: HWND, x: i32, y: i32) {
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(hwnd, &mut rc) };
+    let w = rc.right;
     let h = rc.bottom;
 
     let mut switched = false;
     let mut pending_edit_vis: Option<(HWND, bool)> = None;
     let mut pending_search_text: Option<(HWND, String)> = None;
+    let mut pending_detail: Option<(crate::sys::proc_detail_win::ProcessDetailContext, bool, bool)> = None;
 
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
-        if st.active_tab == InspectTab::Info || st.active_tab == InspectTab::Settings {
+        let sidebar_w = st.sidebar_width();
+        if x < sidebar_w {
             return;
-        };
+        }
+        let _ = w;
+        if st.active_inline_view() != crate::sys::inline_panels::InlineView::None
+            || st.active_tab == InspectTab::Info
+            || st.active_tab == InspectTab::Settings
+        {
+            return;
+        }
 
-        let top_h = st.top_bar_height();
+        let content_top = st.table_content_top();
         let hdr_h = st.header_height();
         let btm_h = st.bottom_bar_height();
         let row_h = st.row_height();
-        let table_top = top_h + hdr_h;
+        let table_top = content_top + hdr_h;
         let table_bottom = h - btm_h;
 
         // Doppio clic sull'header tabella -> ripristina organizzazione colonne predefinita!
-        if (top_h..table_top).contains(&y) {
+        if (content_top..table_top).contains(&y) {
             st.col_widths_procs = [220, 80, 80, 110, 110, 70];
             st.col_widths_sockets = [200, 70, 60, 180, 180];
             st.col_widths_services = [200, 280, 120, 100];
@@ -2923,25 +3581,7 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
                     ProcItem::Child { proc_idx, .. } | ProcItem::Single { proc_idx } => {
                         if let Some(p) = st.procs.get(proc_idx) {
                             let pid = p.pid;
-                            if p.sockets_count > 0 {
-                                pending_edit_vis = st.set_active_tab(InspectTab::Sockets);
-                                let q = pid.to_string();
-                                st.filter_text = q.clone();
-                                st.scroll_y = 0;
-                                st.selected_index = None;
-                                st.apply_filter();
-                                pending_search_text = Some((st.search_edit, q));
-                                switched = true;
-                            } else if !p.services_summary.is_empty() {
-                                pending_edit_vis = st.set_active_tab(InspectTab::Services);
-                                let q = pid.to_string();
-                                st.filter_text = q.clone();
-                                st.scroll_y = 0;
-                                st.selected_index = None;
-                                st.apply_filter();
-                                pending_search_text = Some((st.search_edit, q));
-                                switched = true;
-                            }
+                            pending_detail = st.build_detail_context(pid);
                         }
                     }
                 }
@@ -2986,6 +3626,9 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
         let wstr: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
         unsafe { SetWindowTextW(edit, wstr.as_ptr()) };
     }
+    if let Some((ctx, is_dark, is_it)) = pending_detail {
+        crate::sys::proc_detail_win::show_for_process(hwnd, ctx, is_dark, is_it);
+    }
     if switched {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
@@ -3008,15 +3651,24 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
-        if st.active_tab == InspectTab::Info || st.active_tab == InspectTab::Settings {
+        let sidebar_w = st.sidebar_width();
+        if x < sidebar_w {
+            return;
+        }
+        let x = x - sidebar_w;
+        let w = (w - sidebar_w).max(320);
+        if st.active_inline_view() != crate::sys::inline_panels::InlineView::None
+            || st.active_tab == InspectTab::Info
+            || st.active_tab == InspectTab::Settings
+        {
             return;
         }
 
-        let top_h = st.top_bar_height();
+        let content_top = st.table_content_top();
         let hdr_h = st.header_height();
         let btm_h = st.bottom_bar_height();
         let row_h = st.row_height();
-        let table_top = top_h + hdr_h;
+        let table_top = content_top + hdr_h;
         let table_bottom = h - btm_h;
         let sb_reserve = st.scale(20);
 
@@ -3052,6 +3704,10 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     const IDM_KILL: usize = 2005;
     const IDM_OPEN_LOCATION: usize = 2006;
     const IDM_COPY_PID: usize = 2007;
+    const IDM_DETAILS: usize = 2008;
+    const IDM_SUSPEND_TREE: usize = 2040;
+    const IDM_RESUME_TREE: usize = 2041;
+    const IDM_KILL_TREE: usize = 2042;
 
     const IDM_SOCK_CLOSE: usize = 2010;
     const IDM_SOCK_COPY_REMOTE: usize = 2011;
@@ -3080,8 +3736,19 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
         };
 
         if is_processes {
+            append_item(
+                IDM_DETAILS,
+                if is_it {
+                    "🔎 Dettagli processo (PE, Env, DLL, Thread, Handle)…"
+                } else {
+                    "🔎 Process details (PE, Env, DLL, Thread, Handle)…"
+                },
+            );
+            append_sep();
             append_item(IDM_SUSPEND, if is_it { "⏸ Sospendi processo" } else { "⏸ Suspend process" });
             append_item(IDM_RESUME, if is_it { "▶ Ripristina processo" } else { "▶ Resume process" });
+            append_item(IDM_SUSPEND_TREE, if is_it { "⏸ Sospendi albero" } else { "⏸ Suspend tree" });
+            append_item(IDM_RESUME_TREE, if is_it { "▶ Riprendi albero" } else { "▶ Resume tree" });
             append_sep();
             append_item(
                 IDM_ECOQOS_ON,
@@ -3093,6 +3760,7 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
             );
             append_sep();
             append_item(IDM_KILL, if is_it { "❌ Termina processo (Canc)" } else { "❌ End process (Del)" });
+            append_item(IDM_KILL_TREE, if is_it { "💥 Termina intero albero" } else { "💥 Kill process tree" });
             append_sep();
             append_item(IDM_OPEN_LOCATION, if is_it { "📁 Apri percorso file" } else { "📁 Open file location" });
             append_item(IDM_COPY_PID, if is_it { "📋 Copia PID" } else { "📋 Copy PID" });
@@ -3137,15 +3805,24 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
             return;
         }
 
+        let mut pending_detail: Option<(crate::sys::proc_detail_win::ProcessDetailContext, bool, bool)> = None;
         STATE.with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(st) = guard.as_mut() else { return };
             match cmd {
+                IDM_DETAILS => {
+                    if let Some(pid) = st.selected_single_pid() {
+                        pending_detail = st.build_detail_context(pid);
+                    }
+                }
                 IDM_SUSPEND => st.suspend_selected(),
                 IDM_RESUME => st.resume_selected(),
+                IDM_SUSPEND_TREE => st.suspend_tree_selected(),
+                IDM_RESUME_TREE => st.resume_tree_selected(),
                 IDM_ECOQOS_ON => st.ecoqos_selected(true),
                 IDM_ECOQOS_OFF => st.ecoqos_selected(false),
                 IDM_KILL => st.kill_selected(),
+                IDM_KILL_TREE => st.kill_tree_selected(),
                 IDM_OPEN_LOCATION => st.open_location_selected(),
                 IDM_COPY_PID => st.copy_pid_selected(hwnd),
                 IDM_SOCK_CLOSE => {
@@ -3252,7 +3929,58 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
                 _ => {}
             }
         });
+        if let Some((ctx, is_dark, is_it)) = pending_detail {
+            crate::sys::proc_detail_win::show_for_process(hwnd, ctx, is_dark, is_it);
+        }
         InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+fn sidebar_hint(section: NavSection, sub_opt: Option<usize>, is_it: bool) -> &'static str {
+    match (section, sub_opt, is_it) {
+        (NavSection::Processes, _, true) => "Processi attivi, CPU, RAM, handle, leak e orfani",
+        (NavSection::Processes, _, false) => "Active processes, CPU, RAM, handles, leaks and orphans",
+        (NavSection::Network, None, true) => "Espande/chiude le schede di rete (connessioni, feed, IP/DNS)",
+        (NavSection::Network, None, false) => "Expand/collapse network views (connections, feed, IP/DNS)",
+        (NavSection::Network, Some(0), true) => "Connessioni TCP e porte UDP aperte per processo",
+        (NavSection::Network, Some(0), false) => "Open TCP connections and UDP ports per process",
+        (NavSection::Network, Some(1), true) => "Feed live aperture/chiusure TCP/UDP in tempo reale",
+        (NavSection::Network, Some(1), false) => "Real-time feed of TCP/UDP openings and closures",
+        (NavSection::Network, Some(2), true) => "IP pubblico, tutte le schede attive, gateway, DNS e ping",
+        (NavSection::Network, Some(2), false) => "Public IP, all active adapters, gateways, DNS and ping",
+        (NavSection::System, None, true) => "Espande/chiude il monitoraggio di sistema",
+        (NavSection::System, None, false) => "Expand/collapse system monitoring views",
+        (NavSection::System, Some(0), true) => "Servizi Windows con stato, avvio e arresto",
+        (NavSection::System, Some(0), false) => "Windows services status, start and stop",
+        (NavSection::System, Some(1), true) => "App e task di avvio automatico Windows",
+        (NavSection::System, Some(1), false) => "Windows startup apps and tasks",
+        (NavSection::System, Some(2), true) => "Salute dischi NVMe S.M.A.R.T. e spazio volumi",
+        (NavSection::System, Some(2), false) => "NVMe S.M.A.R.T. health and disk space",
+        (NavSection::System, Some(3), true) => "App che stanno usando microfono o webcam ora",
+        (NavSection::System, Some(3), false) => "Apps currently accessing microphone or webcam",
+        (NavSection::System, Some(4), true) => "Ultimi crash, blocchi e spegnimenti anomali Windows",
+        (NavSection::System, Some(4), false) => "Recent Windows crashes, hangs and power errors",
+        (NavSection::Tools, None, true) => "Espande/chiude gli strumenti attivi e configurabili",
+        (NavSection::Tools, None, false) => "Expand/collapse active configurable tools",
+        (NavSection::Tools, Some(0), true) => "Digita gli appunti come tasti reali (dove Ctrl+V è bloccato)",
+        (NavSection::Tools, Some(0), false) => "Type clipboard as real keystrokes (where Ctrl+V is blocked)",
+        (NavSection::Tools, Some(1), true) => "Impedisce sospensione PC/schermo per i minuti indicati",
+        (NavSection::Tools, Some(1), false) => "Prevent PC/display sleep for the specified minutes",
+        (NavSection::Tools, Some(2), true) => "Azioni rapide: Mirino Finestra→PID, Flush DNS, Copia IP",
+        (NavSection::Tools, Some(2), false) => "Quick actions: Window→PID target, Flush DNS, Copy IP",
+        (NavSection::Tools, Some(3), true) => "Spike Snapshot, Processi Lampo e Diff Installer",
+        (NavSection::Tools, Some(3), false) => "Spike Snapshot, Flash Procs and Installer Diff",
+        (NavSection::Settings, _, true) => "Configura icone tray, riquadro hover, avvio e allarmi",
+        (NavSection::Settings, _, false) => "Configure tray icons, hover popup, autostart and alerts",
+        (NavSection::Search, _, true) => {
+            "Cerca ovunque inline (Ctrl+K): processi, :porte, IP, file bloccati, servizi, avvio, dischi, privacy, crash, viste"
+        }
+        (NavSection::Search, _, false) => {
+            "Inline global search (Ctrl+K): processes, :ports, IP, locked files, services, startup, disks, privacy, crashes, views"
+        }
+        (NavSection::Info, _, true) => "Informazioni su nextm, versione e aggiornamenti",
+        (NavSection::Info, _, false) => "About nextm, version and updates",
+        _ => "",
     }
 }
 
@@ -3263,17 +3991,50 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let h = rc.bottom;
 
     let mut changed = false;
+    let mut hint_payload: Option<(Option<&'static str>, bool, u32)> = None;
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
         st.last_mouse_x = x;
         st.last_mouse_y = y;
+        let is_it = st.is_italian();
 
-        let top_h = st.top_bar_height();
+        let sidebar_w = st.sidebar_width();
+        if x < sidebar_w {
+            let hr = &st.hamburger_rect;
+            let on_hamb = (hr.left..hr.right).contains(&x) && (hr.top..hr.bottom).contains(&y);
+            let new_nav = st
+                .nav_rects
+                .iter()
+                .position(|(r, _, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y));
+            let htxt = if on_hamb {
+                Some(if is_it { "Espande o comprime il menu laterale" } else { "Expand or collapse sidebar" })
+            } else {
+                new_nav.and_then(|i| st.nav_rects.get(i)).map(|(_, sec, sub)| sidebar_hint(*sec, *sub, is_it))
+            };
+            hint_payload = Some((htxt, st.is_dark, st.dpi));
+            if st.hover_nav != new_nav {
+                st.hover_nav = new_nav;
+                changed = true;
+            }
+            if st.hover_row.is_some() {
+                st.hover_row = None;
+                changed = true;
+            }
+            return;
+        }
+        if st.hover_nav.is_some() {
+            st.hover_nav = None;
+            changed = true;
+        }
+        let x = x - sidebar_w;
+        let w = (w - sidebar_w).max(320);
+
+        let content_top = st.table_content_top();
         let hdr_h = st.header_height();
         let btm_h = st.bottom_bar_height();
         let row_h = st.row_height();
-        let table_top = top_h + hdr_h;
+        let table_top = content_top + hdr_h;
         let table_bottom = h - btm_h;
         let sb_reserve = st.scale(20);
 
@@ -3290,6 +4051,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 st.scroll_y = (st.scrollbar_drag_start_scroll + delta).clamp(0, max_s);
                 changed = true;
             }
+            hint_payload = Some((None, st.is_dark, st.dpi));
             return;
         }
 
@@ -3302,12 +4064,96 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                 st.get_col_widths_mut()[col_idx] = new_base_w;
             }
             changed = true;
+            hint_payload = Some((None, st.is_dark, st.dpi));
             return;
         }
 
-        // Hover su separatore colonna (y: top_h..table_top)
-        if st.active_tab != InspectTab::Info && st.active_tab != InspectTab::Settings && (top_h..table_top).contains(&y)
+        // Hover sui bottoni oppure trascinamento scrollbar nei pannelli inline
+        if st.active_inline_view() != crate::sys::inline_panels::InlineView::None && st.inline.on_mouse_move(x, y) {
+            changed = true;
+        }
+        if st.inline.is_dragging_scrollbar() {
+            hint_payload = Some((None, st.is_dark, st.dpi));
+            return;
+        }
+        // Hover sui bottoni top/bottom bar (aggiorna subito l'hint testuale in basso e il tooltip flottante)
+        let in_r = |r: &RECT| r.right > r.left && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
         {
+            static LAST_BAR_MASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+            let mask = u8::from(in_r(&st.table_info_rect))
+                | (u8::from(in_r(&st.top_crosshair_rect)) << 1)
+                | (u8::from(in_r(&st.group_btn_rect)) << 3)
+                | (u8::from(in_r(&st.bottom_btn_rects[0])) << 4)
+                | (u8::from(in_r(&st.bottom_btn_rects[1])) << 5)
+                | (u8::from(in_r(&st.bottom_btn_rects[2])) << 6);
+            if LAST_BAR_MASK.swap(mask, core::sync::atomic::Ordering::Relaxed) != mask {
+                changed = true;
+            }
+        }
+
+        let bar_hint = if let Some(h) = st.inline.hover_hint(is_it) {
+            Some(h)
+        } else if st
+            .hung_kill_rect
+            .is_some_and(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        {
+            Some(if is_it { "Termina subito il processo bloccato" } else { "Terminate hung process immediately" })
+        } else if in_r(&st.table_info_rect) {
+            Some(if is_it { "Mostra o nasconde la guida di questa vista" } else { "Toggle help guide for this view" })
+        } else if in_r(&st.top_crosshair_rect) {
+            Some(if st.active_section == NavSection::Network {
+                if is_it {
+                    "Clicca una finestra per vedere subito le sue connessioni TCP/UDP"
+                } else {
+                    "Click any window to inspect its TCP/UDP connections"
+                }
+            } else if is_it {
+                "Clicca una finestra per aprire i dettagli del suo processo"
+            } else {
+                "Click any window to open its process detail"
+            })
+        } else if in_r(&st.group_btn_rect) {
+            Some(if is_it {
+                "Raggruppa o separa le voci con lo stesso nome"
+            } else {
+                "Group or ungroup entries sharing the same name"
+            })
+        } else if in_r(&st.bottom_btn_rects[0]) {
+            match (st.active_tab, is_it) {
+                (InspectTab::Processes, true) => Some("Termina forzatamente il processo o gruppo selezionato"),
+                (InspectTab::Processes, false) => Some("Forcefully terminate the selected process or group"),
+                (InspectTab::Sockets, true) => Some("Chiude la connessione TCP selezionata"),
+                (InspectTab::Sockets, false) => Some("Close the selected TCP connection"),
+                (InspectTab::Services, true) => Some("Avvia o ferma il servizio Windows selezionato"),
+                (InspectTab::Services, false) => Some("Start or stop the selected Windows service"),
+                (InspectTab::Startup, true) => Some("Abilita o disabilita la voce di avvio selezionata"),
+                (InspectTab::Startup, false) => Some("Enable or disable the selected startup entry"),
+                (InspectTab::Info, true) => Some("Apre Gestione attività di Windows"),
+                (InspectTab::Info, false) => Some("Open Windows Task Manager"),
+                _ => None,
+            }
+        } else if in_r(&st.bottom_btn_rects[1]) {
+            Some(if is_it { "Aggiorna subito i dati visualizzati (F5)" } else { "Refresh displayed data (F5)" })
+        } else if in_r(&st.bottom_btn_rects[2]) {
+            Some(if is_it {
+                "Riavvia nextm come Amministratore (SMART, servizi, processi protetti)"
+            } else {
+                "Restart nextm as Administrator (SMART, services, protected processes)"
+            })
+        } else if st.active_inline_view() == crate::sys::inline_panels::InlineView::None
+            && st.active_tab == InspectTab::Settings
+        {
+            settings_hint_at(x, y, w, h, st.dpi, is_it)
+        } else {
+            None
+        };
+        hint_payload = Some((bar_hint, st.is_dark, st.dpi));
+
+        // Hover su separatore colonna (y: content_top..table_top)
+        let is_table = st.active_inline_view() == crate::sys::inline_panels::InlineView::None
+            && st.active_tab != InspectTab::Info
+            && st.active_tab != InspectTab::Settings;
+        if is_table && (content_top..table_top).contains(&y) {
             let bounds = st.col_bounds(w);
             let sep = find_col_sep(&bounds, x);
             if st.hover_col_sep != sep {
@@ -3320,11 +4166,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         }
 
         // Hover su riga tabella
-        let new_hover = if st.active_tab != InspectTab::Info
-            && st.active_tab != InspectTab::Settings
-            && (table_top..table_bottom).contains(&y)
-            && x < (w - sb_reserve)
-        {
+        let new_hover = if is_table && (table_top..table_bottom).contains(&y) && x < (w - sb_reserve) {
             let idx = ((y - table_top + st.scroll_y) / row_h) as usize;
             if idx < st.row_count() { Some(idx) } else { None }
         } else {
@@ -3337,6 +4179,9 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         }
     });
 
+    if let Some((htxt, dark, dpi)) = hint_payload {
+        crate::sys::ui_hint::show_near_cursor(htxt, dark, dpi);
+    }
     if changed {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
@@ -3347,7 +4192,7 @@ fn on_mouse_up(hwnd: HWND) {
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
-        if st.is_dragging_scrollbar || st.resizing_col.is_some() {
+        if st.is_dragging_scrollbar || st.resizing_col.is_some() || st.inline.on_mouse_up() {
             st.is_dragging_scrollbar = false;
             st.resizing_col = None;
             unsafe { ReleaseCapture() };
@@ -3364,6 +4209,7 @@ fn on_key_down(hwnd: HWND, key: u32) {
     let mut repaint = false;
     let mut hide_window = false;
     let mut pending_edit_vis: Option<(HWND, bool)> = None;
+    let mut pending_detail: Option<(crate::sys::proc_detail_win::ProcessDetailContext, bool, bool)> = None;
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
@@ -3542,6 +4388,20 @@ fn on_key_down(hwnd: HWND, key: u32) {
                     repaint = true;
                 }
             }
+            0x4B if unsafe { GetKeyState(0x11) } < 0 => {
+                // Ctrl+K: apre la vista inline "Cerca ovunque" nella sidebar
+                pending_edit_vis = st.set_section_and_sub(NavSection::Search, 0, hwnd);
+                repaint = true;
+            }
+            0x0D => {
+                // Invio: apre i dettagli del processo selezionato
+                if st.active_inline_view() == crate::sys::inline_panels::InlineView::None
+                    && st.active_tab == InspectTab::Processes
+                    && let Some(pid) = st.selected_single_pid()
+                {
+                    pending_detail = st.build_detail_context(pid);
+                }
+            }
             0x27 => {
                 // Freccia destra: espande gruppo
                 if st.active_tab == InspectTab::Processes
@@ -3600,8 +4460,187 @@ fn on_key_down(hwnd: HWND, key: u32) {
     if let Some((edit, visible)) = pending_edit_vis {
         sync_search_edit_visibility(edit, visible);
     }
+    if let Some((ctx, is_dark, is_it)) = pending_detail {
+        crate::sys::proc_detail_win::show_for_process(hwnd, ctx, is_dark, is_it);
+    }
     if repaint {
         unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+}
+
+unsafe fn paint_sidebar(mem_dc: HDC, sidebar_w: i32, h: i32, is_dark: bool, is_it: bool, st: &mut InspectState) {
+    let pal = crate::sys::ui_theme::UiPalette::for_theme(is_dark);
+    let sb_rc = RECT { left: 0, top: 0, right: sidebar_w, bottom: h };
+    let sb_br = CreateSolidBrush(pal.header_bg);
+    FillRect(mem_dc, &sb_rc, sb_br);
+    DeleteObject(sb_br);
+
+    // Linea verticale di separazione a destra
+    let sep_rc = RECT { left: sidebar_w - 1, top: 0, right: sidebar_w, bottom: h };
+    let sep_br = CreateSolidBrush(pal.border);
+    FillRect(mem_dc, &sep_rc, sep_br);
+    DeleteObject(sep_br);
+
+    // Pulsante hamburger in alto a sinistra
+    let top_h = st.top_bar_height();
+    let h_btn = RECT { left: st.scale(6), top: st.scale(6), right: st.scale(40), bottom: top_h - st.scale(6) };
+    st.hamburger_rect = h_btn;
+    let bar_br = CreateSolidBrush(pal.text);
+    let bx1 = h_btn.left + st.scale(9);
+    let bx2 = h_btn.right - st.scale(9);
+    let bar_h = st.scale(2).max(2);
+    let mid_y = (h_btn.top + h_btn.bottom) / 2;
+    for dy in [-st.scale(5), 0, st.scale(5)] {
+        let brc = RECT { left: bx1, top: mid_y + dy - bar_h / 2, right: bx2, bottom: mid_y + dy - bar_h / 2 + bar_h };
+        FillRect(mem_dc, &brc, bar_br);
+    }
+    DeleteObject(bar_br);
+
+    if st.sidebar_expanded {
+        SelectObject(mem_dc, st.fonts.title);
+        SetTextColor(mem_dc, pal.accent);
+        let brand = wide!("nextm");
+        TextOutW(mem_dc, st.scale(46), (top_h - st.scale(16)) / 2, brand.as_ptr(), 5);
+    }
+
+    st.nav_rects.clear();
+    let item_h = st.scale(32).max(28);
+    let sub_item_h = st.scale(24).max(22);
+    let pad_x = st.scale(6);
+    let pad_icon_x = st.scale(12);
+    let pad_text_x = st.scale(32);
+    let text_dy = st.scale(7);
+    let sub_text_dy = st.scale(4);
+    let expanded = st.sidebar_expanded;
+    let active_section = st.active_section;
+    let expanded_section = st.expanded_section;
+    let active_sub_idx = match active_section {
+        NavSection::Network => st.net_sub as usize,
+        NavSection::System => st.sys_sub as usize,
+        NavSection::Tools => st.tools_sub as usize,
+        _ => 0,
+    };
+    let hover_nav = st.hover_nav;
+    let caret_pad = st.scale(16);
+    let font_mono = st.fonts.mono;
+    let font_body = st.fonts.body;
+    let bottom_start = h - (item_h + st.scale(4)) * SIDEBAR_BOTTOM.len() as i32 - st.scale(12);
+    let sep_top = bottom_start - st.scale(8);
+
+    let paint_entry =
+        |dc: HDC, entry: &SidebarEntry, y: i32, idx: usize, rects: &mut Vec<(RECT, NavSection, Option<usize>)>| {
+            let rrc = RECT { left: pad_x, top: y, right: sidebar_w - pad_x, bottom: y + item_h };
+            let is_active = entry.section == active_section;
+            let is_hover = hover_nav == Some(idx);
+            let is_expandable = matches!(entry.section, NavSection::Network | NavSection::System | NavSection::Tools);
+            let is_open = expanded && expanded_section == Some(entry.section);
+
+            if is_active || is_hover {
+                let bg = if is_active { pal.row_sel } else { pal.row_hover };
+                let br = CreateSolidBrush(bg);
+                FillRect(dc, &rrc, br);
+                DeleteObject(br);
+            }
+            if is_active {
+                let ind = RECT { left: rrc.left, top: rrc.top + 5, right: rrc.left + 3, bottom: rrc.bottom - 5 };
+                let ib = CreateSolidBrush(pal.accent);
+                FillRect(dc, &ind, ib);
+                DeleteObject(ib);
+            }
+
+            SelectObject(dc, font_mono);
+            let badge_col = if is_active { pal.accent } else { pal.cyan };
+            crate::sys::ui_theme::draw_text(dc, rrc.left + pad_icon_x, y + text_dy, entry.icon, badge_col);
+            if expanded {
+                SelectObject(dc, font_body);
+                let fg = if is_active { pal.accent_text } else { pal.text };
+                crate::sys::ui_theme::draw_text(
+                    dc,
+                    rrc.left + pad_text_x,
+                    y + text_dy,
+                    if is_it { entry.it } else { entry.en },
+                    fg,
+                );
+                if is_expandable {
+                    let caret = if is_open { "▾" } else { "▸" };
+                    crate::sys::ui_theme::draw_text(dc, rrc.right - caret_pad, y + text_dy, caret, pal.text_dim);
+                }
+            }
+            rects.push((rrc, entry.section, None));
+        };
+
+    let mut cy = top_h + st.scale(8);
+    for entry in SIDEBAR_MAIN {
+        let idx = st.nav_rects.len();
+        paint_entry(mem_dc, entry, cy, idx, &mut st.nav_rects);
+        cy += item_h + st.scale(3);
+
+        if expanded && expanded_section == Some(entry.section) {
+            let sub_labels: &[&str] = match entry.section {
+                NavSection::Network => {
+                    if is_it {
+                        &["Connessioni", "Feed Live", "Interfacce & IP"]
+                    } else {
+                        &["Connections", "Live Feed", "Interfaces & IP"]
+                    }
+                }
+                NavSection::System => {
+                    if is_it {
+                        &["Servizi", "Avvio", "Dischi & SMART", "Privacy (Mic/Cam)", "Eventi & Crash"]
+                    } else {
+                        &["Services", "Startup", "Disks & SMART", "Privacy (Mic/Cam)", "Events & Crashes"]
+                    }
+                }
+                NavSection::Tools => {
+                    if is_it {
+                        &["ClickPaste", "Tieni Sveglio", "Azioni rapide", "Diagnostica"]
+                    } else {
+                        &["ClickPaste", "Keep Awake", "Quick actions", "Diagnostics"]
+                    }
+                }
+                _ => &[],
+            };
+            for (sub_idx, lbl) in sub_labels.iter().enumerate() {
+                if cy + sub_item_h > sep_top - st.scale(2) {
+                    break;
+                }
+                let s_idx = st.nav_rects.len();
+                let src =
+                    RECT { left: pad_x + st.scale(14), top: cy, right: sidebar_w - pad_x, bottom: cy + sub_item_h };
+                let s_active = active_section == entry.section && active_sub_idx == sub_idx;
+                let s_hover = hover_nav == Some(s_idx);
+                if s_active || s_hover {
+                    let bg = if s_active { pal.row_sel } else { pal.row_hover };
+                    let br = CreateSolidBrush(bg);
+                    FillRect(mem_dc, &src, br);
+                    DeleteObject(br);
+                }
+                if s_active {
+                    let ind = RECT { left: src.left, top: src.top + 4, right: src.left + 2, bottom: src.bottom - 4 };
+                    let ib = CreateSolidBrush(pal.accent);
+                    FillRect(mem_dc, &ind, ib);
+                    DeleteObject(ib);
+                }
+                SelectObject(mem_dc, font_body);
+                let fg = if s_active { pal.accent_text } else { pal.text_dim };
+                crate::sys::ui_theme::draw_text(mem_dc, src.left + st.scale(12), cy + sub_text_dy, lbl, fg);
+                st.nav_rects.push((src, entry.section, Some(sub_idx)));
+                cy += sub_item_h + 2;
+            }
+            cy += st.scale(3);
+        }
+    }
+
+    let sep2 = RECT { left: pad_x, top: sep_top, right: sidebar_w - pad_x, bottom: sep_top + 1 };
+    let s2b = CreateSolidBrush(pal.border);
+    FillRect(mem_dc, &sep2, s2b);
+    DeleteObject(s2b);
+
+    let mut by = bottom_start;
+    for entry in SIDEBAR_BOTTOM {
+        let idx = st.nav_rects.len();
+        paint_entry(mem_dc, entry, by, idx, &mut st.nav_rects);
+        by += item_h + st.scale(4);
     }
 }
 
@@ -3619,6 +4658,7 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
     let old_bmp = SelectObject(mem_dc, mem_bmp);
     let mut pending_edit_move: Option<(HWND, (i32, i32, i32, i32))> = None;
+    let mut pending_inline_edits: Vec<crate::sys::inline_panels::PendingEditOp> = Vec::new();
 
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
@@ -3653,71 +4693,103 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
 
         SetBkMode(mem_dc, TRANSPARENT as _);
 
-        // 1. Sfondo generale
+        // 1. Sfondo generale (tutta la finestra)
         let bg_brush = CreateSolidBrush(bg_color);
         FillRect(mem_dc, &rc, bg_brush);
         DeleteObject(bg_brush);
 
+        let full_w = w;
+        let sidebar_w = st.sidebar_width();
+        let w = (full_w - sidebar_w).max(320);
+        let mut old_org: POINT = zeroed();
+        SetViewportOrgEx(mem_dc, sidebar_w, 0, &mut old_org);
+
         let top_h = st.top_bar_height();
+        let sub_h = st.sub_bar_height();
+        let bar_bottom = top_h + sub_h;
+        let info_h = st.table_info_height();
+        let content_top = bar_bottom + info_h;
         let hdr_h = st.header_height();
         let btm_h = st.bottom_bar_height();
         let row_h = st.row_height();
+        let inline_view = st.active_inline_view();
 
-        // 2. Barra in alto (y: 0..top_h)
+        // 2. Barra in alto del contenuto (titolo sezione + azioni contestuali + Cerca)
         let header_rc = RECT { left: 0, top: 0, right: w, bottom: top_h };
         let h_brush = CreateSolidBrush(header_bg);
         FillRect(mem_dc, &header_rc, h_brush);
         DeleteObject(h_brush);
 
-        // Disegna Tabs con larghezza dinamica e DPI-aware
-        let tab_h = st.scale(28).max(24);
-        let tab_y1 = (top_h - tab_h) / 2;
-        let tab_y2 = tab_y1 + tab_h;
-        let tab_pad = st.scale(12);
-        let tab_gap = st.scale(4);
-        let mut cur_tab_x = st.scale(14);
-
-        let tabs = [
-            (s.inspect_tab_processes, st.active_tab == InspectTab::Processes),
-            (s.inspect_tab_sockets, st.active_tab == InspectTab::Sockets),
-            (s.inspect_tab_services, st.active_tab == InspectTab::Services),
-            (s.inspect_tab_startup, st.active_tab == InspectTab::Startup),
-            (s.inspect_tab_settings, st.active_tab == InspectTab::Settings),
-            (s.inspect_tab_info, st.active_tab == InspectTab::Info),
-        ];
-
-        for (i, &(text, active)) in tabs.iter().enumerate() {
-            let len = text.len().saturating_sub(1);
-            let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-            GetTextExtentPoint32W(mem_dc, text.as_ptr(), len as i32, &mut sz);
-            let tab_w = sz.cx + tab_pad * 2;
-            let tab_rc = RECT { left: cur_tab_x, top: tab_y1, right: cur_tab_x + tab_w, bottom: tab_y2 };
-            st.tab_rects[i] = tab_rc;
-
-            let t_brush = CreateSolidBrush(if active { active_tab_bg } else { inactive_tab_bg });
-            FillRect(mem_dc, &tab_rc, t_brush);
-            DeleteObject(t_brush);
-
-            SetTextColor(mem_dc, if active { 0x00FFFFFF } else { text_dim });
-            let tx = cur_tab_x + (tab_w - sz.cx) / 2;
-            let ty = tab_y1 + (tab_h - sz.cy) / 2;
-            TextOutW(mem_dc, tx, ty, text.as_ptr(), len as i32);
-
-            cur_tab_x += tab_w + tab_gap;
-        }
-        let tabs_end_x = cur_tab_x;
+        let page_title = match st.active_section {
+            NavSection::Processes => {
+                if is_it {
+                    "Processi"
+                } else {
+                    "Processes"
+                }
+            }
+            NavSection::Network => match st.net_sub {
+                NetSubTab::Sockets => if is_it { "Rete — Connessioni" } else { "Network — Connections" },
+                NetSubTab::LiveFeed => if is_it { "Rete — Feed Live" } else { "Network — Live Feed" },
+                NetSubTab::WifiPing => if is_it { "Rete — Interfacce & IP" } else { "Network — Interfaces & IP" },
+            },
+            NavSection::System => match st.sys_sub {
+                SysSubTab::Services => if is_it { "Sistema — Servizi" } else { "System — Services" },
+                SysSubTab::Startup => if is_it { "Sistema — Avvio" } else { "System — Startup" },
+                SysSubTab::Smart => if is_it { "Sistema — Dischi & SMART" } else { "System — Disks & SMART" },
+                SysSubTab::Privacy => if is_it { "Sistema — Privacy (Mic/Cam)" } else { "System — Privacy (Mic/Cam)" },
+                SysSubTab::Events => if is_it { "Sistema — Eventi & Crash" } else { "System — Events & Crashes" },
+            },
+            NavSection::Tools => match st.tools_sub {
+                ToolsSubTab::ClickPaste => if is_it { "Strumenti — ClickPaste" } else { "Tools — ClickPaste" },
+                ToolsSubTab::Caffeine => if is_it { "Strumenti — Tieni Sveglio" } else { "Tools — Keep Awake" },
+                ToolsSubTab::QuickActions => if is_it { "Strumenti — Azioni rapide" } else { "Tools — Quick actions" },
+                ToolsSubTab::Diagnostics => if is_it { "Strumenti — Diagnostica" } else { "Tools — Diagnostics" },
+            },
+            NavSection::Settings => {
+                if is_it {
+                    "Impostazioni"
+                } else {
+                    "Settings"
+                }
+            }
+            NavSection::Search => {
+                if is_it {
+                    "Cerca ovunque"
+                } else {
+                    "Search all"
+                }
+            }
+            NavSection::Info => {
+                if is_it {
+                    "Informazioni"
+                } else {
+                    "About"
+                }
+            }
+        };
+        SelectObject(mem_dc, font_title);
+        SetTextColor(mem_dc, text_normal);
+        let pt_w: Vec<u16> = page_title.encode_utf16().collect();
+        let mut sz_pt: windows_sys::Win32::Foundation::SIZE = zeroed();
+        GetTextExtentPoint32W(mem_dc, pt_w.as_ptr(), pt_w.len() as i32, &mut sz_pt);
+        TextOutW(mem_dc, st.scale(14), (top_h - sz_pt.cy) / 2, pt_w.as_ptr(), pt_w.len() as i32);
+        let tabs_end_x = st.scale(14) + sz_pt.cx + st.scale(12);
 
         let edit_h = st.scale(26).max(22);
         let edit_y = (top_h - edit_h) / 2;
         let edit_w = st.scale(200).min((w - tabs_end_x - st.scale(130)).max(st.scale(100)));
         let edit_x = w - edit_w - st.scale(14);
-        let new_edit_rect = (edit_x, edit_y, edit_w, edit_h);
+        // search_edit è HWND figlio: usa coordinate client reali della finestra (+ sidebar_w).
+        let new_edit_rect = (sidebar_w + edit_x, edit_y, edit_w, edit_h);
         if st.search_edit_rect != new_edit_rect {
             st.search_edit_rect = new_edit_rect;
             pending_edit_move = Some((st.search_edit, new_edit_rect));
         }
 
-        if st.active_tab == InspectTab::Processes || st.active_tab == InspectTab::Sockets {
+        if inline_view == crate::sys::inline_panels::InlineView::None
+            && (st.active_tab == InspectTab::Processes || st.active_tab == InspectTab::Sockets)
+        {
             let is_grouped = if st.active_tab == InspectTab::Processes { st.group_procs } else { st.group_sockets };
             let gb_w = st.scale(110).max(85);
             let gb_x2 = edit_x - st.scale(8);
@@ -3746,8 +4818,46 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
             st.group_btn_rect = zeroed();
         }
 
+        // Pulsante "Mirino" nella barra in alto di Processi e Rete → Connessioni
+        st.top_crosshair_rect = zeroed();
+        if st.active_section == NavSection::Processes
+            || (st.active_section == NavSection::Network && st.net_sub == NetSubTab::Sockets)
+        {
+            let pal = crate::sys::ui_theme::UiPalette::for_theme(is_dark);
+            SelectObject(mem_dc, font_body);
+            let right_anchor = if st.group_btn_rect.left > 0 {
+                st.group_btn_rect.left - st.scale(8)
+            } else {
+                edit_x - st.scale(8)
+            };
+            let m_w = st.scale(74).max(64);
+            let m_rc = RECT {
+                left: right_anchor - m_w,
+                top: edit_y,
+                right: right_anchor,
+                bottom: edit_y + edit_h,
+            };
+            if m_rc.left > tabs_end_x + st.scale(6) {
+                crate::sys::ui_theme::draw_button(
+                    mem_dc,
+                    &m_rc,
+                    if is_it { "Mirino" } else { "Target" },
+                    pal.btn_bg,
+                    pal.border,
+                    pal.accent,
+                );
+                st.top_crosshair_rect = m_rc;
+            }
+        }
+
         if st.active_tab == InspectTab::Processes && !st.hung_windows.is_empty() {
-            let gb_x1 = if st.group_btn_rect.left > 0 { st.group_btn_rect.left } else { edit_x };
+            let gb_x1 = if st.top_crosshair_rect.left > 0 {
+                st.top_crosshair_rect.left
+            } else if st.group_btn_rect.left > 0 {
+                st.group_btn_rect.left
+            } else {
+                edit_x
+            };
             let b_x1 = tabs_end_x + st.scale(8);
             let b_x2 = (gb_x1 - st.scale(8)).min(b_x1 + st.scale(320));
             if b_x2 > b_x1 + st.scale(70) {
@@ -3791,13 +4901,112 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
             st.hung_kill_rect = None;
         }
 
-        if st.active_tab == InspectTab::Settings {
+        // Pulsante "? Info" nella top bar per le 4 viste tabella (sottomenu spostati nell'hamburger!)
+        st.table_info_rect = zeroed();
+        st.sub_tab_rects.clear();
+        if inline_view == crate::sys::inline_panels::InlineView::None
+            && !matches!(st.active_tab, InspectTab::Settings | InspectTab::Info)
+        {
+            let pal = crate::sys::ui_theme::UiPalette::for_theme(is_dark);
+            SelectObject(mem_dc, font_body);
+            let iw = st.scale(62);
+            let irc = RECT {
+                left: tabs_end_x + st.scale(4),
+                top: edit_y,
+                right: tabs_end_x + st.scale(4) + iw,
+                bottom: edit_y + edit_h,
+            };
+            let right_limit = if st.top_crosshair_rect.left > 0 {
+                st.top_crosshair_rect.left
+            } else if st.group_btn_rect.left > 0 {
+                st.group_btn_rect.left
+            } else {
+                edit_x
+            };
+            if irc.right < right_limit - st.scale(8) {
+                crate::sys::ui_theme::draw_button(
+                    mem_dc,
+                    &irc,
+                    if is_it { "? Info" } else { "? Help" },
+                    if st.table_info_open { pal.accent } else { pal.btn_bg },
+                    if st.table_info_open { pal.accent } else { pal.border },
+                    if st.table_info_open { pal.accent_text } else { pal.cyan },
+                );
+                st.table_info_rect = irc;
+            }
+        }
+
+        // Banner informativo opzionale per le viste tabella
+        if info_h > 0 {
+            let pal = crate::sys::ui_theme::UiPalette::for_theme(is_dark);
+            let box_rc = RECT { left: st.scale(10), top: bar_bottom + st.scale(4), right: w - st.scale(10), bottom: content_top - st.scale(4) };
+            crate::sys::ui_theme::draw_card(mem_dc, &box_rc, pal.header_bg, pal.accent);
+            let (l1, l2) = match (st.active_tab, is_it) {
+                (InspectTab::Processes, true) => (
+                    "Cos'è: elenco processi live con CPU %, RAM, thread, handle, GDI/USER e badge orfani/leak.",
+                    "Come si usa: doppio clic o Invio per i dettagli 7-tab; tasto destro per albero, priorità e affinità. Filtri: orphan, handle, gdi.",
+                ),
+                (InspectTab::Processes, false) => (
+                    "What: live process list with CPU %, RAM, threads, handles, GDI/USER and orphan/leak badges.",
+                    "How: double-click or Enter for 7-tab detail; right-click for tree, priority and affinity. Filters: orphan, handle, gdi.",
+                ),
+                (InspectTab::Sockets, true) => (
+                    "Cos'è: connessioni TCP e porte UDP aperte associate a ciascun processo.",
+                    "Come si usa: filtra per :porta o nome; tasto destro o pulsante in basso per chiudere connessioni TCP.",
+                ),
+                (InspectTab::Sockets, false) => (
+                    "What: active TCP connections and open UDP ports mapped to each process.",
+                    "How: filter by :port or name; right-click or use the bottom button to close TCP connections.",
+                ),
+                (InspectTab::Services, true) => (
+                    "Cos'è: servizi Windows installati con stato e PID host (inclusi gruppi svchost).",
+                    "Come si usa: cerca per nome o descrizione e usa il pulsante in basso per avviare/fermare il servizio.",
+                ),
+                (InspectTab::Services, false) => (
+                    "What: installed Windows services with status and host PID (including svchost groups).",
+                    "How: search by name or description and use the bottom button to start/stop a service.",
+                ),
+                (InspectTab::Startup, true) => (
+                    "Cos'è: programmi e app MSIX che si avviano con Windows (Registro, cartelle Avvio e Store).",
+                    "Come si usa: seleziona una voce per abilitarla/disabilitarla oppure doppio clic per aprire il percorso.",
+                ),
+                (InspectTab::Startup, false) => (
+                    "What: apps and MSIX tasks launched at Windows startup (Registry, Startup folders and Store).",
+                    "How: select an entry to enable/disable or double-click to open its location.",
+                ),
+                _ => ("", ""),
+            };
+            SelectObject(mem_dc, font_body);
+            crate::sys::ui_theme::draw_text(mem_dc, box_rc.left + st.scale(10), box_rc.top + st.scale(4), l1, pal.text);
+            crate::sys::ui_theme::draw_text(mem_dc, box_rc.left + st.scale(10), box_rc.top + st.scale(20), l2, pal.text_dim);
+        }
+
+        if inline_view != crate::sys::inline_panels::InlineView::None {
+            pending_inline_edits = st.inline.paint(
+                hwnd,
+                mem_dc,
+                sidebar_w,
+                w,
+                bar_bottom,
+                h - btm_h,
+                st.dpi,
+                is_dark,
+                is_it,
+                inline_view,
+                font_title,
+                font_body,
+                font_mono,
+            );
+        } else if st.active_tab == InspectTab::Settings {
+            pending_inline_edits = st.inline.hide_all_edits();
             paint_settings_page(mem_dc, w, h, is_dark, &st.fonts, s, st.dpi);
         } else if st.active_tab == InspectTab::Info {
+            pending_inline_edits = st.inline.hide_all_edits();
             paint_info_page(mem_dc, w, h, is_dark, st, s);
         } else {
-            // 3. Header Colonne della tabella (y: top_h..top_h + hdr_h)
-            let tbl_hdr_rc = RECT { left: 0, top: top_h, right: w, bottom: top_h + hdr_h };
+            pending_inline_edits = st.inline.hide_all_edits();
+            // 3. Header Colonne della tabella (y: content_top..content_top + hdr_h)
+            let tbl_hdr_rc = RECT { left: 0, top: content_top, right: w, bottom: content_top + hdr_h };
             let th_brush = CreateSolidBrush(table_header_bg);
             FillRect(mem_dc, &tbl_hdr_rc, th_brush);
             DeleteObject(th_brush);
@@ -3819,8 +5028,8 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
                 let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
                 GetTextExtentPoint32W(dc, wstr.as_ptr(), wstr.len() as i32, &mut sz);
                 let tx = if align_right { x2 - sz.cx - 8 } else { x1 + 8 };
-                let ty = top_h + (hdr_h - sz.cy) / 2;
-                let clip_rc = RECT { left: x1 + 2, top: top_h, right: x2 - 2, bottom: top_h + hdr_h };
+                let ty = content_top + (hdr_h - sz.cy) / 2;
+                let clip_rc = RECT { left: x1 + 2, top: content_top, right: x2 - 2, bottom: content_top + hdr_h };
                 ExtTextOutW(dc, tx, ty, ETO_CLIPPED, &clip_rc, wstr.as_ptr(), wstr.len() as u32, core::ptr::null());
             };
 
@@ -3890,19 +5099,19 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
             // Tacche verticali separatori colonne nell'header
             let sep_brush = CreateSolidBrush(border_color);
             for &(x1, _) in bounds.iter().skip(1) {
-                let sep_rc = RECT { left: x1 - 1, top: top_h + 4, right: x1, bottom: top_h + hdr_h - 4 };
+                let sep_rc = RECT { left: x1 - 1, top: content_top + 4, right: x1, bottom: content_top + hdr_h - 4 };
                 FillRect(mem_dc, &sep_rc, sep_brush);
             }
             DeleteObject(sep_brush);
 
             // Linea divisoria sotto l'header della tabella
             let div_brush = CreateSolidBrush(border_color);
-            let div_rc = RECT { left: 0, top: top_h + hdr_h - 1, right: w, bottom: top_h + hdr_h };
+            let div_rc = RECT { left: 0, top: content_top + hdr_h - 1, right: w, bottom: content_top + hdr_h };
             FillRect(mem_dc, &div_rc, div_brush);
             DeleteObject(div_brush);
 
             // 4. Righe della tabella (y: table_top..table_bottom)
-            let table_top = top_h + hdr_h;
+            let table_top = content_top + hdr_h;
             let table_bottom = h - btm_h;
             let visible_rows = ((table_bottom - table_top) / row_h + 2) as usize;
             let start_idx = (st.scroll_y / row_h) as usize;
@@ -3971,6 +5180,8 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
                                 sockets_count,
                                 is_hung,
                                 is_leak,
+                                is_handle_leak,
+                                is_orphan,
                                 is_expanded,
                                 ..
                             }) => {
@@ -3979,13 +5190,17 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
                                     if is_it { " [⚠️ Non risponde]" } else { " [⚠️ Not responding]" }
                                 } else if *is_leak {
                                     " [⚠️ Leak]"
+                                } else if *is_handle_leak {
+                                    " [⚠️ Handle]"
+                                } else if *is_orphan {
+                                    if is_it { " [Orfano]" } else { " [Orphan]" }
                                 } else {
                                     ""
                                 };
                                 let name_display = format!("{arrow}{name} ({count}){badge}");
                                 let name_color = if *is_hung {
                                     Some(text_red)
-                                } else if *is_leak {
+                                } else if *is_leak || *is_handle_leak || *is_orphan {
                                     Some(text_yellow)
                                 } else {
                                     None
@@ -4046,6 +5261,11 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
                                             format!("    └─ {} [⚠️ Leak +{} MB]", p.name, p.mem_delta_mb),
                                             Some(text_yellow),
                                         )
+                                    } else if p.is_handle_leak {
+                                        (format!("    └─ {} [{}]", p.name, resource_leak_badge(p)), Some(text_yellow))
+                                    } else if p.is_orphan {
+                                        let otag = if is_it { "Orfano" } else { "Orphan" };
+                                        (format!("    └─ {} [{otag}]", p.name), Some(text_yellow))
                                     } else {
                                         (format!("    └─ {}", p.name), Some(text_dim))
                                     };
@@ -4109,6 +5329,11 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
                                         (format!("{}{hung_msg}", p.name), Some(text_red))
                                     } else if p.is_leak {
                                         (format!("{} [⚠️ Leak +{} MB]", p.name, p.mem_delta_mb), Some(text_yellow))
+                                    } else if p.is_handle_leak {
+                                        (format!("{} [{}]", p.name, resource_leak_badge(p)), Some(text_yellow))
+                                    } else if p.is_orphan {
+                                        let otag = if is_it { "Orfano" } else { "Orphan" };
+                                        (format!("{} [{otag}]", p.name), Some(text_yellow))
                                     } else {
                                         (p.name.clone(), None)
                                     };
@@ -4413,102 +5638,109 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         SelectObject(mem_dc, font_body);
 
         let has_sel = st.selected_index.is_some();
-        match st.active_tab {
-            InspectTab::Processes => {
-                let (btn_text, active) = match st.selected_proc_item() {
-                    Some(ProcItem::Group { count, .. }) => {
-                        let term_group = if is_it { "Termina Gruppo" } else { "Terminate Group" };
-                        (format!("{term_group} ({count})"), true)
-                    }
-                    Some(ProcItem::Child { .. }) | Some(ProcItem::Single { .. }) => {
-                        let name =
-                            String::from_utf16_lossy(&s.inspect_btn_kill[..s.inspect_btn_kill.len().saturating_sub(1)]);
-                        (name, true)
-                    }
-                    None => {
-                        let name =
-                            String::from_utf16_lossy(&s.inspect_btn_kill[..s.inspect_btn_kill.len().saturating_sub(1)]);
-                        (name, false)
-                    }
-                };
-                let btn_wstr: Vec<u16> = btn_text.encode_utf16().chain(core::iter::once(0)).collect();
-                let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-                GetTextExtentPoint32W(mem_dc, btn_wstr.as_ptr(), btn_wstr.len().saturating_sub(1) as i32, &mut sz);
-                let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
-                st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, &btn_wstr, active);
-                cur_btn_x += b1_w + btn_gap;
-            }
-            InspectTab::Sockets => {
-                let (btn_text, active) = match st.selected_socket_item() {
-                    Some(SocketItem::Group { tcp_count, .. }) => {
-                        let close_conn = if is_it { "Chiudi Connessioni" } else { "Close Connections" };
-                        (format!("{close_conn} ({tcp_count})"), *tcp_count > 0)
-                    }
-                    Some(SocketItem::Child { socket_idx }) | Some(SocketItem::Single { socket_idx }) => {
-                        let is_tcp = st.sockets.get(*socket_idx).map(|s| s.proto == "TCP").unwrap_or(false);
-                        (
+        if inline_view != crate::sys::inline_panels::InlineView::None {
+            st.bottom_btn_rects[0] = zeroed();
+        } else {
+            match st.active_tab {
+                InspectTab::Processes => {
+                    let (btn_text, active) = match st.selected_proc_item() {
+                        Some(ProcItem::Group { count, .. }) => {
+                            let term_group = if is_it { "Termina Gruppo" } else { "Terminate Group" };
+                            (format!("{term_group} ({count})"), true)
+                        }
+                        Some(ProcItem::Child { .. }) | Some(ProcItem::Single { .. }) => {
+                            let name = String::from_utf16_lossy(
+                                &s.inspect_btn_kill[..s.inspect_btn_kill.len().saturating_sub(1)],
+                            );
+                            (name, true)
+                        }
+                        None => {
+                            let name = String::from_utf16_lossy(
+                                &s.inspect_btn_kill[..s.inspect_btn_kill.len().saturating_sub(1)],
+                            );
+                            (name, false)
+                        }
+                    };
+                    let btn_wstr: Vec<u16> = btn_text.encode_utf16().chain(core::iter::once(0)).collect();
+                    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+                    GetTextExtentPoint32W(mem_dc, btn_wstr.as_ptr(), btn_wstr.len().saturating_sub(1) as i32, &mut sz);
+                    let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
+                    st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, &btn_wstr, active);
+                    cur_btn_x += b1_w + btn_gap;
+                }
+                InspectTab::Sockets => {
+                    let (btn_text, active) = match st.selected_socket_item() {
+                        Some(SocketItem::Group { tcp_count, .. }) => {
+                            let close_conn = if is_it { "Chiudi Connessioni" } else { "Close Connections" };
+                            (format!("{close_conn} ({tcp_count})"), *tcp_count > 0)
+                        }
+                        Some(SocketItem::Child { socket_idx }) | Some(SocketItem::Single { socket_idx }) => {
+                            let is_tcp = st.sockets.get(*socket_idx).map(|s| s.proto == "TCP").unwrap_or(false);
+                            (
+                                String::from_utf16_lossy(
+                                    &s.inspect_btn_close_conn[..s.inspect_btn_close_conn.len().saturating_sub(1)],
+                                ),
+                                is_tcp,
+                            )
+                        }
+                        None => (
                             String::from_utf16_lossy(
                                 &s.inspect_btn_close_conn[..s.inspect_btn_close_conn.len().saturating_sub(1)],
                             ),
-                            is_tcp,
-                        )
-                    }
-                    None => (
-                        String::from_utf16_lossy(
-                            &s.inspect_btn_close_conn[..s.inspect_btn_close_conn.len().saturating_sub(1)],
+                            false,
                         ),
-                        false,
-                    ),
-                };
-                let btn_wstr: Vec<u16> = btn_text.encode_utf16().chain(core::iter::once(0)).collect();
-                let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-                GetTextExtentPoint32W(mem_dc, btn_wstr.as_ptr(), btn_wstr.len().saturating_sub(1) as i32, &mut sz);
-                let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
-                st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, &btn_wstr, active);
-                cur_btn_x += b1_w + btn_gap;
-            }
-            InspectTab::Services => {
-                let is_running = st
-                    .selected_index
-                    .and_then(|idx| st.filtered_services.get(idx))
-                    .and_then(|&s_idx| st.services.get(s_idx))
-                    .map(|s| s.is_running)
-                    .unwrap_or(false);
-                let btn_text = if is_running { s.inspect_btn_stop_svc } else { s.inspect_btn_start_svc };
-                let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-                GetTextExtentPoint32W(mem_dc, btn_text.as_ptr(), btn_text.len().saturating_sub(1) as i32, &mut sz);
-                let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
-                st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, btn_text, has_sel);
-                cur_btn_x += b1_w + btn_gap;
-            }
-            InspectTab::Startup => {
-                let (btn_text, active) = match st.selected_startup() {
-                    Some(r) => {
-                        let txt = if r.entry.state.is_enabled() { s.inspect_btn_disable } else { s.inspect_btn_enable };
-                        (txt, !r.entry.state.is_policy())
-                    }
-                    None => (s.inspect_btn_disable, false),
-                };
-                let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-                GetTextExtentPoint32W(mem_dc, btn_text.as_ptr(), btn_text.len().saturating_sub(1) as i32, &mut sz);
-                let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
-                st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, btn_text, active);
-                cur_btn_x += b1_w + btn_gap;
-            }
-            InspectTab::Info => {
-                let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
-                GetTextExtentPoint32W(
-                    mem_dc,
-                    s.inspect_btn_taskmgr.as_ptr(),
-                    s.inspect_btn_taskmgr.len().saturating_sub(1) as i32,
-                    &mut sz,
-                );
-                let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
-                st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, s.inspect_btn_taskmgr, true);
-                cur_btn_x += b1_w + btn_gap;
-            }
-            InspectTab::Settings => {
-                st.bottom_btn_rects[0] = zeroed();
+                    };
+                    let btn_wstr: Vec<u16> = btn_text.encode_utf16().chain(core::iter::once(0)).collect();
+                    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+                    GetTextExtentPoint32W(mem_dc, btn_wstr.as_ptr(), btn_wstr.len().saturating_sub(1) as i32, &mut sz);
+                    let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
+                    st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, &btn_wstr, active);
+                    cur_btn_x += b1_w + btn_gap;
+                }
+                InspectTab::Services => {
+                    let is_running = st
+                        .selected_index
+                        .and_then(|idx| st.filtered_services.get(idx))
+                        .and_then(|&s_idx| st.services.get(s_idx))
+                        .map(|s| s.is_running)
+                        .unwrap_or(false);
+                    let btn_text = if is_running { s.inspect_btn_stop_svc } else { s.inspect_btn_start_svc };
+                    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+                    GetTextExtentPoint32W(mem_dc, btn_text.as_ptr(), btn_text.len().saturating_sub(1) as i32, &mut sz);
+                    let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
+                    st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, btn_text, has_sel);
+                    cur_btn_x += b1_w + btn_gap;
+                }
+                InspectTab::Startup => {
+                    let (btn_text, active) = match st.selected_startup() {
+                        Some(r) => {
+                            let txt =
+                                if r.entry.state.is_enabled() { s.inspect_btn_disable } else { s.inspect_btn_enable };
+                            (txt, !r.entry.state.is_policy())
+                        }
+                        None => (s.inspect_btn_disable, false),
+                    };
+                    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+                    GetTextExtentPoint32W(mem_dc, btn_text.as_ptr(), btn_text.len().saturating_sub(1) as i32, &mut sz);
+                    let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
+                    st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, btn_text, active);
+                    cur_btn_x += b1_w + btn_gap;
+                }
+                InspectTab::Info => {
+                    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+                    GetTextExtentPoint32W(
+                        mem_dc,
+                        s.inspect_btn_taskmgr.as_ptr(),
+                        s.inspect_btn_taskmgr.len().saturating_sub(1) as i32,
+                        &mut sz,
+                    );
+                    let b1_w = (sz.cx + st.scale(28)).max(st.scale(140));
+                    st.bottom_btn_rects[0] = draw_btn(mem_dc, cur_btn_x, cur_btn_x + b1_w, s.inspect_btn_taskmgr, true);
+                    cur_btn_x += b1_w + btn_gap;
+                }
+                InspectTab::Settings => {
+                    st.bottom_btn_rects[0] = zeroed();
+                }
             }
         }
 
@@ -4537,8 +5769,31 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
             st.bottom_btn_rects[2] = zeroed();
         }
 
-        // Testo di stato a destra
-        let status_str = if let Some((msg, ts)) = &st.status_msg
+        // Testo di stato / hint contestuale al passaggio del mouse su ogni pulsante
+        let mx = st.last_mouse_x - sidebar_w;
+        let my = st.last_mouse_y;
+        let in_r = |r: &RECT| r.right > r.left && (r.left..r.right).contains(&mx) && (r.top..r.bottom).contains(&my);
+        let btn_hint: Option<&'static str> = if let Some(h) = st.inline.hover_hint(is_it) {
+            Some(h)
+        } else if in_r(&st.table_info_rect) {
+            Some(if is_it { "Mostra o nasconde la guida di questa vista" } else { "Toggle help guide for this view" })
+        } else if in_r(&st.top_crosshair_rect) {
+            Some(if st.active_section == NavSection::Network {
+                if is_it { "Clicca una finestra per vedere subito le sue connessioni TCP/UDP" } else { "Click any window to inspect its TCP/UDP connections" }
+            } else if is_it { "Clicca una finestra per aprire i dettagli del suo processo" } else { "Click any window to open its process detail" })
+        } else if in_r(&st.group_btn_rect) {
+            Some(if is_it { "Raggruppa o separa le voci con lo stesso nome" } else { "Group or ungroup entries sharing the same name" })
+        } else if in_r(&st.bottom_btn_rects[1]) {
+            Some(if is_it { "Aggiorna manualmente i dati visualizzati (F5)" } else { "Manually refresh displayed data (F5)" })
+        } else if in_r(&st.bottom_btn_rects[2]) {
+            Some(if is_it { "Riavvia nextm come Amministratore per azioni protette e SMART" } else { "Restart nextm as Administrator for protected actions & SMART" })
+        } else {
+            None
+        };
+
+        let status_str = if let Some(hint) = btn_hint {
+            hint.to_string()
+        } else if let Some((msg, ts)) = &st.status_msg
             && ts.elapsed().as_secs() < 3
         {
             msg.clone()
@@ -4562,12 +5817,16 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         };
 
         let status_wstr: Vec<u16> = status_str.encode_utf16().collect();
-        SetTextColor(mem_dc, text_dim);
+        SetTextColor(mem_dc, if btn_hint.is_some() { text_cyan } else { text_dim });
         let mut sz_stat: windows_sys::Win32::Foundation::SIZE = zeroed();
         GetTextExtentPoint32W(mem_dc, status_wstr.as_ptr(), status_wstr.len() as i32, &mut sz_stat);
         let tx = w - sz_stat.cx - st.scale(14);
         let ty = btn_y1 + (btn_h - sz_stat.cy) / 2;
         TextOutW(mem_dc, tx, ty, status_wstr.as_ptr(), status_wstr.len() as i32);
+
+        // Ripristina origine DC prima di disegnare la sidebar hamburger a sinistra
+        SetViewportOrgEx(mem_dc, old_org.x, old_org.y, null_mut());
+        paint_sidebar(mem_dc, sidebar_w, h, is_dark, is_it, st);
 
         // Cleanup
         SelectObject(mem_dc, old_font);
@@ -4581,6 +5840,13 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
 
     if let Some((edit, rect)) = pending_edit_move {
         apply_search_edit_bounds(edit, rect);
+    }
+    if !pending_inline_edits.is_empty() && crate::sys::inline_panels::apply_pending_edits(&pending_inline_edits) {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    let focus_qs = with_state_mut(|st| st.inline.take_pending_focus()).flatten();
+    if let Some(qs_hw) = focus_qs {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(qs_hw);
     }
 }
 
@@ -4633,10 +5899,10 @@ impl SettingsLayout {
         let card_y = start_y + scale(50);
         let gap = scale(14);
         let card_w = ((w - start_x * 2 - gap * 2) / 3).max(scale(220));
-        let card_h = (h - card_y - scale(16)).max(scale(520));
+        let card_h = (h - card_y - scale(16)).max(scale(540));
         let btn_w = scale(84);
         let btn_h = scale(24).max(22);
-        let row_h = scale(30).max(26);
+        let row_h = scale(27).max(24);
 
         let cx1 = start_x;
         let cx2 = start_x + card_w + gap;
@@ -4689,7 +5955,7 @@ impl SettingsLayout {
 
     #[inline]
     pub fn card2_row_y(&self, row: i32) -> i32 {
-        self.row_y(row)
+        if row <= 12 { self.row_y(row) } else { self.row_y(row) + self.scale(6) }
     }
 
     #[inline]
@@ -4697,7 +5963,7 @@ impl SettingsLayout {
         let elev_offset = if is_elevated { 0 } else { self.scale(26) };
         if row < 3 {
             self.row_y(row)
-        } else if row < 6 {
+        } else if row == 3 {
             self.row_y(row) + elev_offset
         } else {
             self.row_y(row) + elev_offset + self.scale(24)
@@ -5020,6 +6286,16 @@ unsafe fn paint_settings_page(
     );
     draw_toggle(sl.b1_x1, sl.b1_x2, r11, settings.ecoqos, lbl_on, lbl_off);
 
+    let r12 = sl.card1_row_y(12);
+    draw_label(
+        sl.cx1 + sl.scale(14),
+        r12 + sl.scale(4),
+        if is_it { "Icona ClickPaste" } else { "ClickPaste Icon" },
+        false,
+        None,
+    );
+    draw_toggle(sl.b1_x1, sl.b1_x2, r12, settings.is_icon_active(crate::settings::ICON_CLICKPASTE), lbl_on, lbl_off);
+
     // CARD 2: RIQUADRO HOVER (POPUP)
     draw_card_frame(
         sl.cx2,
@@ -5171,6 +6447,51 @@ unsafe fn paint_settings_page(
     );
     draw_stepper(sl.b2_x1, sl.b2_x2, c2_r11, &settings.hover_top_n_net.to_string());
 
+    let c2_r12 = sl.card2_row_y(12);
+    draw_label(
+        sl.cx2 + sl.scale(14),
+        c2_r12 + sl.scale(6),
+        if is_it { "MONITORING EXTRA SU HOVER" } else { "EXTRA HOVER MONITORING" },
+        false,
+        Some(text_cyan),
+    );
+    let c2_r13 = sl.card2_row_y(13);
+    draw_label(
+        sl.cx2 + sl.scale(14),
+        c2_r13 + sl.scale(4),
+        if is_it { "Wi-Fi & Ping su hover" } else { "Wi-Fi & Ping on hover" },
+        false,
+        None,
+    );
+    draw_toggle(sl.b2_x1, sl.b2_x2, c2_r13, settings.hover_net_diag, lbl_on, lbl_off);
+    let c2_r14 = sl.card2_row_y(14);
+    draw_label(
+        sl.cx2 + sl.scale(14),
+        c2_r14 + sl.scale(4),
+        if is_it { "Mic / Webcam su hover" } else { "Mic / Camera on hover" },
+        false,
+        None,
+    );
+    draw_toggle(sl.b2_x1, sl.b2_x2, c2_r14, settings.hover_privacy, lbl_on, lbl_off);
+    let c2_r15 = sl.card2_row_y(15);
+    draw_label(
+        sl.cx2 + sl.scale(14),
+        c2_r15 + sl.scale(4),
+        if is_it { "SMART NVMe su hover" } else { "NVMe SMART on hover" },
+        false,
+        None,
+    );
+    draw_toggle(sl.b2_x1, sl.b2_x2, c2_r15, settings.hover_smart, lbl_on, lbl_off);
+    let c2_r16 = sl.card2_row_y(16);
+    draw_label(
+        sl.cx2 + sl.scale(14),
+        c2_r16 + sl.scale(4),
+        if is_it { "Orfani / Leak su hover" } else { "Orphans / Leaks on hover" },
+        false,
+        None,
+    );
+    draw_toggle(sl.b2_x1, sl.b2_x2, c2_r16, settings.hover_health, lbl_on, lbl_off);
+
     // CARD 3: SISTEMA & AVVISI
     draw_card_frame(
         sl.cx3,
@@ -5235,13 +6556,19 @@ unsafe fn paint_settings_page(
     }
 
     let c3_r3 = sl.card3_row_y(3, is_elevated);
-    draw_label(
-        sl.cx3 + sl.scale(14),
-        c3_r3,
-        if is_it { "Lingua interfaccia" } else { "Interface language" },
-        false,
-        None,
-    );
+    let os_lang_it = core::ptr::eq(crate::strings::for_langid(crate::sys::ui_langid()), &crate::strings::IT);
+    let lang_title = if settings.language == crate::settings::Language::Auto {
+        if is_it {
+            format!("Lingua interfaccia (Auto: {})", if os_lang_it { "IT" } else { "EN" })
+        } else {
+            format!("Interface language (Auto: {})", if os_lang_it { "IT" } else { "EN" })
+        }
+    } else if is_it {
+        "Lingua interfaccia".to_string()
+    } else {
+        "Interface language".to_string()
+    };
+    draw_label(sl.cx3 + sl.scale(14), c3_r3, &lang_title, false, None);
     let lang_w = (sl.card_w - sl.scale(28) - sl.scale(12)) / 3;
     let l1_x1 = sl.cx3 + sl.scale(14);
     let l1_x2 = l1_x1 + lang_w;
@@ -5277,7 +6604,7 @@ unsafe fn paint_settings_page(
     let c3_r4 = sl.card3_row_y(4, is_elevated);
     draw_label(
         sl.cx3 + sl.scale(14),
-        c3_r4 + sl.scale(24),
+        c3_r4 + sl.scale(6),
         if is_it { "AVVISI PROATTIVI (TRAY)" } else { "PROACTIVE ALERTS (TRAY)" },
         false,
         Some(text_cyan),
@@ -5376,6 +6703,224 @@ unsafe fn paint_settings_page(
     SelectObject(dc, old_font);
 }
 
+fn settings_hint_at(x: i32, y: i32, w: i32, h: i32, dpi: u32, is_it: bool) -> Option<&'static str> {
+    let sl = SettingsLayout::new(w, h, dpi);
+    let is_elevated = crate::sys::elevation::is_elevated();
+
+    // Card 1: Icone Tray
+    if (sl.cx1 + sl.scale(10)..sl.cx1 + sl.card_w - sl.scale(10)).contains(&x) {
+        let in_r = |r: i32| (sl.card1_row_y(r)..sl.card1_row_y(r) + sl.btn_h).contains(&y);
+        return if in_r(0) {
+            Some(if is_it { "Mostra o nasconde la percentuale CPU nella tray" } else { "Show or hide CPU % tray icon" })
+        } else if in_r(1) {
+            Some(if is_it { "Mostra o nasconde la percentuale RAM nella tray" } else { "Show or hide RAM % tray icon" })
+        } else if in_r(2) {
+            Some(if is_it { "Mostra o nasconde il carico GPU % nella tray" } else { "Show or hide GPU % tray icon" })
+        } else if in_r(3) {
+            Some(if is_it {
+                "Mostra o nasconde il traffico di rete nella tray"
+            } else {
+                "Show or hide network rate tray icon"
+            })
+        } else if in_r(4) {
+            Some(if is_it { "Mostra la temperatura ACPI / CPU nella tray" } else { "Show ACPI / CPU temperature icon" })
+        } else if in_r(5) {
+            Some(if is_it { "Mostra la temperatura GPU nella tray" } else { "Show GPU temperature icon" })
+        } else if in_r(6) {
+            Some(if is_it {
+                "Mostra la temperatura del disco/SSD nella tray"
+            } else {
+                "Show disk/SSD temperature icon"
+            })
+        } else if in_r(7) {
+            Some(if is_it {
+                "Sceglie se visualizzare la rete in Bit/s o Byte/s"
+            } else {
+                "Choose Bit/s or Byte/s network units"
+            })
+        } else if (sl.card1_row_y(8)..sl.card1_row_y(8) + sl.scale(44)).contains(&y) {
+            Some(if is_it {
+                "Solo cifre oppure icona + cifra nelle icone tray"
+            } else {
+                "Digits only or icon + digits style"
+            })
+        } else if in_r(9) {
+            Some(if is_it { "Sospende i campionamenti a schermo spento" } else { "Pause sampling when display is off" })
+        } else if in_r(10) {
+            Some(if is_it {
+                "Riduce la frequenza col risparmio batteria"
+            } else {
+                "Slow down polling in battery saver mode"
+            })
+        } else if in_r(11) {
+            Some(if is_it {
+                "Esegue nextm sui core efficienti (EcoQoS)"
+            } else {
+                "Run nextm on efficient CPU cores (EcoQoS)"
+            })
+        } else if in_r(12) {
+            Some(if is_it {
+                "Mostra l'icona ClickPaste dedicata (clic: mirino)"
+            } else {
+                "Show dedicated ClickPaste tray icon (click: crosshair)"
+            })
+        } else {
+            None
+        };
+    }
+    // Card 2: Hover Popup
+    if (sl.cx2 + sl.scale(10)..sl.cx2 + sl.card_w - sl.scale(10)).contains(&x) {
+        let in_r = |r: i32| (sl.card2_row_y(r)..sl.card2_row_y(r) + sl.btn_h).contains(&y);
+        return if in_r(0) {
+            Some(if is_it {
+                "Intervallo tra due aggiornamenti delle metriche"
+            } else {
+                "Polling interval between metric updates"
+            })
+        } else if in_r(1) {
+            Some(if is_it {
+                "Standard (% tempo CPU) o Utilità (scalata a frequenza)"
+            } else {
+                "Standard CPU time or Utility scaled % mode"
+            })
+        } else if in_r(2) {
+            Some(if is_it {
+                "Mostra il carico di ogni core nel riquadro hover"
+            } else {
+                "Show per-core usage inside hover popup"
+            })
+        } else if in_r(3) {
+            Some(if is_it {
+                "Mostra spazio libero/usato e I/O dischi su hover"
+            } else {
+                "Show disk space and I/O on hover popup"
+            })
+        } else if in_r(4) {
+            Some(if is_it {
+                "Mostra mini grafici ultimi 30 secondi su hover"
+            } else {
+                "Show 30s sparkline graphs on hover popup"
+            })
+        } else if in_r(5) {
+            Some(if is_it {
+                "Mostra carico GPU 3D e VRAM usata su hover"
+            } else {
+                "Show GPU 3D usage and VRAM on hover popup"
+            })
+        } else if in_r(6) || in_r(7) {
+            Some(if is_it {
+                "Mostra i processi che consumano più CPU (e quanti)"
+            } else {
+                "Show top CPU processes (and max count)"
+            })
+        } else if in_r(8) || in_r(9) {
+            Some(if is_it {
+                "Mostra i processi che usano più RAM (e quanti)"
+            } else {
+                "Show top RAM processes (and max count)"
+            })
+        } else if in_r(10) || in_r(11) {
+            Some(if is_it { "Mostra i processi con più traffico Rete/I/O" } else { "Show top Network/I/O processes" })
+        } else if in_r(13) {
+            Some(if is_it {
+                "Aggiunge Wi-Fi & ping locale su hover (zero HTTP)"
+            } else {
+                "Show Wi-Fi & local ping on hover (no HTTP)"
+            })
+        } else if in_r(14) {
+            Some(if is_it {
+                "Mostra se microfono o webcam sono attivi su hover"
+            } else {
+                "Show active mic/webcam indicator on hover"
+            })
+        } else if in_r(15) {
+            Some(if is_it {
+                "Mostra vita residua % e °C NVMe su hover"
+            } else {
+                "Show NVMe remaining life % and °C on hover"
+            })
+        } else if in_r(16) {
+            Some(if is_it {
+                "Mostra conteggio processi bloccati/leak/orfani su hover"
+            } else {
+                "Show hung/leak/orphan counts on hover"
+            })
+        } else {
+            None
+        };
+    }
+    // Card 3: Sistema & Avvisi
+    if (sl.cx3 + sl.scale(10)..sl.cx3 + sl.card_w - sl.scale(10)).contains(&x) {
+        let in_r = |r: i32| (sl.card3_row_y(r, is_elevated)..sl.card3_row_y(r, is_elevated) + sl.btn_h).contains(&y);
+        return if in_r(0) {
+            Some(if is_it {
+                "Avvia nextm automaticamente al login utente"
+            } else {
+                "Launch nextm automatically at user sign-in"
+            })
+        } else if in_r(1) {
+            Some(if is_it {
+                "Avvia nextm come Admin via Utilità di pianificazione"
+            } else {
+                "Launch nextm elevated via Task Scheduler"
+            })
+        } else if !is_elevated
+            && (sl.card3_row_y(2, is_elevated) + sl.scale(24)..sl.card3_row_y(2, is_elevated) + sl.scale(24) + sl.btn_h)
+                .contains(&y)
+        {
+            Some(if is_it {
+                "Riavvia subito nextm con privilegi di Amministratore"
+            } else {
+                "Restart nextm with Administrator privileges"
+            })
+        } else if (sl.card3_row_y(3, is_elevated) + sl.scale(20)
+            ..sl.card3_row_y(3, is_elevated) + sl.scale(20) + sl.btn_h)
+            .contains(&y)
+        {
+            Some(if is_it {
+                "Auto (OS): italiano su Windows italiano, inglese su tutte le altre lingue. Oppure forza Italiano/English"
+            } else {
+                "Auto (OS): Italian on Italian Windows, English on all other languages. Or force Italian/English"
+            })
+        } else if in_r(5) || in_r(6) {
+            Some(if is_it {
+                "Notifica tray quando la CPU supera la soglia"
+            } else {
+                "Tray alert when CPU exceeds threshold"
+            })
+        } else if in_r(7) || in_r(8) {
+            Some(if is_it {
+                "Notifica tray quando la RAM supera la soglia"
+            } else {
+                "Tray alert when RAM exceeds threshold"
+            })
+        } else if in_r(9) || in_r(10) {
+            Some(if is_it {
+                "Notifica tray quando un disco supera la soglia"
+            } else {
+                "Tray alert when disk usage exceeds threshold"
+            })
+        } else if in_r(11) {
+            Some(if is_it {
+                "Controlla se esiste una versione più recente su GitHub"
+            } else {
+                "Check GitHub for a newer release"
+            })
+        } else if in_r(12) {
+            Some(if is_it {
+                "Salva metriche periodiche su file CSV locale"
+            } else {
+                "Record periodic metrics to local CSV log"
+            })
+        } else if in_r(13) {
+            Some(if is_it { "Apre la cartella con i log CSV Blackbox" } else { "Open Blackbox CSV logs folder" })
+        } else {
+            None
+        };
+    }
+    None
+}
+
 fn handle_settings_click(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> bool {
     let Some((settings, _autostart_reg, _autostart_admin)) = crate::app::get_settings_snapshot() else {
         return false;
@@ -5415,6 +6960,9 @@ fn handle_settings_click(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> bool {
             return true;
         } else if in_row(11) {
             crate::app::execute_command(crate::app::CMD_ECOQOS);
+            return true;
+        } else if in_row(12) {
+            crate::app::execute_command(crate::app::CMD_CLICKPASTE_ICON);
             return true;
         }
     }
@@ -5539,6 +7087,18 @@ fn handle_settings_click(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> bool {
                 crate::app::execute_command(crate::app::CMD_TOP_NET_INC);
                 return true;
             }
+        } else if in_row(13) {
+            crate::app::execute_command(crate::app::CMD_HOVER_NET_DIAG);
+            return true;
+        } else if in_row(14) {
+            crate::app::execute_command(crate::app::CMD_HOVER_PRIVACY);
+            return true;
+        } else if in_row(15) {
+            crate::app::execute_command(crate::app::CMD_HOVER_SMART);
+            return true;
+        } else if in_row(16) {
+            crate::app::execute_command(crate::app::CMD_HOVER_HEALTH);
+            return true;
         }
     }
 
@@ -6123,45 +7683,93 @@ mod tests {
             search_edit: null_mut(),
             engine: InspectEngine::new(),
             active_tab: InspectTab::Processes,
+            active_section: NavSection::Processes,
+            net_sub: NetSubTab::Sockets,
+            sys_sub: SysSubTab::Services,
+            tools_sub: ToolsSubTab::ClickPaste,
+            inline: crate::sys::inline_panels::InlineState::default(),
+            sub_tab_rects: Vec::new(),
+            top_crosshair_rect: unsafe { zeroed() },
+            table_info_open: false,
+            table_info_rect: unsafe { zeroed() },
             procs: vec![
                 ProcessRow {
                     pid: 100,
+                    ppid: 4,
+                    session_id: 1,
                     name: "alpha.exe".into(),
                     cpu_percent: 10.0,
                     ws_bytes: 100,
                     priv_bytes: 100,
+                    io_read_bytes: 0,
+                    io_write_bytes: 0,
                     threads: 1,
+                    handle_count: 10,
+                    gdi_objects: 0,
+                    user_objects: 0,
                     services_summary: String::new(),
                     sockets_count: 0,
                     is_hung: false,
                     is_leak: false,
                     mem_delta_mb: 0,
+                    is_handle_leak: false,
+                    handle_delta: 0,
+                    gdi_delta: 0,
+                    user_delta: 0,
+                    is_orphan: false,
+                    dead_parent_label: None,
                 },
                 ProcessRow {
                     pid: 200,
+                    ppid: 4,
+                    session_id: 1,
                     name: "beta.exe".into(),
                     cpu_percent: 50.0,
                     ws_bytes: 200,
                     priv_bytes: 200,
+                    io_read_bytes: 0,
+                    io_write_bytes: 0,
                     threads: 2,
+                    handle_count: 10,
+                    gdi_objects: 0,
+                    user_objects: 0,
                     services_summary: String::new(),
                     sockets_count: 0,
                     is_hung: false,
                     is_leak: false,
                     mem_delta_mb: 0,
+                    is_handle_leak: false,
+                    handle_delta: 0,
+                    gdi_delta: 0,
+                    user_delta: 0,
+                    is_orphan: false,
+                    dead_parent_label: None,
                 },
                 ProcessRow {
                     pid: 300,
+                    ppid: 4,
+                    session_id: 1,
                     name: "gamma.exe".into(),
                     cpu_percent: 5.0,
                     ws_bytes: 300,
                     priv_bytes: 300,
+                    io_read_bytes: 0,
+                    io_write_bytes: 0,
                     threads: 3,
+                    handle_count: 10,
+                    gdi_objects: 0,
+                    user_objects: 0,
                     services_summary: String::new(),
                     sockets_count: 0,
                     is_hung: false,
                     is_leak: false,
                     mem_delta_mb: 0,
+                    is_handle_leak: false,
+                    handle_delta: 0,
+                    gdi_delta: 0,
+                    user_delta: 0,
+                    is_orphan: false,
+                    dead_parent_label: None,
                 },
             ],
             proc_items: Vec::new(),
@@ -6178,6 +7786,9 @@ mod tests {
             hung_windows: Vec::new(),
             hung_kill_rect: None,
             proc_mem_history: BTreeMap::new(),
+            proc_res_history: BTreeMap::new(),
+            proc_services_map: BTreeMap::new(),
+            proc_sockets_map: BTreeMap::new(),
             filter_text: String::new(),
             selected_index: None,
             selected_key: None,
@@ -6196,7 +7807,11 @@ mod tests {
             col_widths_startup: [230, 180, 115, 145],
             hover_col_sep: None,
             resizing_col: None,
-            tab_rects: unsafe { [zeroed(); 6] },
+            sidebar_expanded: true,
+            expanded_section: None,
+            hamburger_rect: unsafe { zeroed() },
+            nav_rects: Vec::new(),
+            hover_nav: None,
             group_btn_rect: unsafe { zeroed() },
             bottom_btn_rects: unsafe { [zeroed(); 3] },
             is_dragging_scrollbar: false,
@@ -6275,6 +7890,15 @@ mod tests {
             search_edit: null_mut(),
             engine: InspectEngine::new(),
             active_tab: InspectTab::Startup,
+            active_section: NavSection::System,
+            net_sub: NetSubTab::Sockets,
+            sys_sub: SysSubTab::Startup,
+            tools_sub: ToolsSubTab::ClickPaste,
+            inline: crate::sys::inline_panels::InlineState::default(),
+            sub_tab_rects: Vec::new(),
+            top_crosshair_rect: unsafe { zeroed() },
+            table_info_open: false,
+            table_info_rect: unsafe { zeroed() },
             procs: Vec::new(),
             proc_items: Vec::new(),
             group_procs: false,
@@ -6319,6 +7943,9 @@ mod tests {
             hung_windows: Vec::new(),
             hung_kill_rect: None,
             proc_mem_history: BTreeMap::new(),
+            proc_res_history: BTreeMap::new(),
+            proc_services_map: BTreeMap::new(),
+            proc_sockets_map: BTreeMap::new(),
             filter_text: String::new(),
             selected_index: None,
             selected_key: None,
@@ -6337,7 +7964,11 @@ mod tests {
             col_widths_startup: [230, 180, 115, 145],
             hover_col_sep: None,
             resizing_col: None,
-            tab_rects: unsafe { [zeroed(); 6] },
+            sidebar_expanded: true,
+            expanded_section: None,
+            hamburger_rect: unsafe { zeroed() },
+            nav_rects: Vec::new(),
+            hover_nav: None,
             group_btn_rect: unsafe { zeroed() },
             bottom_btn_rects: unsafe { [zeroed(); 3] },
             is_dragging_scrollbar: false,

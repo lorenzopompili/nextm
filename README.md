@@ -117,7 +117,7 @@ Cleanly structured into customizable visual cards:
 nextm is distributed in two formats:
 
 ### Option A: Modern Windows Installer (Recommended)
-Download `nextm-setup-v0.1.9.exe`:
+Download `nextm-setup-v0.2.0.exe`:
 - **Bilingual Setup:** Select between **English** and **Italiano** at launch.
 - **No UAC Required:** Installs cleanly to `%LOCALAPPDATA%\Programs\nextm`.
 - Creates Start Menu and optional Desktop shortcuts.
@@ -125,7 +125,7 @@ Download `nextm-setup-v0.1.9.exe`:
 - **100% Clean Uninstaller:** Integrated into *Windows Settings › Installed Apps*. Safely terminates running instances, deletes scheduled tasks, cleans application binaries, and purges all user registry keys (`HKCU\Software\nextm`).
 
 ### Option B: Self-Contained Portable Edition
-Download `nextm.exe` or `nextm-v0.1.9-windows-x64-portable.zip`:
+Download `nextm.exe` or `nextm-v0.2.0-windows-x64-portable.zip`:
 - A single, self-contained binary with zero installers and zero prerequisites.
 - Run `nextm.exe` from any directory, desktop, or USB thumb drive.
 - Create an empty **`nextm.ini`** file in the same folder to activate **Pure Portable Mode**: nextm will store all settings locally without writing to the Windows Registry.
@@ -152,7 +152,7 @@ Profiled using `cargo xtask bench` on Windows 11 with all telemetry modules acti
 
 | Metric | Result | Description |
 |---|---|---|
-| **Binary Size** | ~1.25 MB | Includes all 6 views, custom raster fonts, icons & telemetry engine |
+| **Binary Size** | ~1.6 MB | Unified sidebar, 7-tab inspector, ClickPaste, raster fonts & telemetry engine |
 | **Private Commit (RAM)** | ~2.9 MB | Full telemetry, process trees & socket correlation running |
 | **Private Working Set** | ~2.4 MB | Minimal physical RAM occupancy |
 | **CPU Usage** | ~0.6% | Single logical core at idle base frequency |

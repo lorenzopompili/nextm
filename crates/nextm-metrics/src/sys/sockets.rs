@@ -15,6 +15,105 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use crate::inspect::{IpAddrKind, SocketInfo, SocketProtocol, TcpState};
 use crate::sys::dll::Library;
+use std::collections::BTreeSet;
+
+/// Tipo di transizione rilevata nel feed live TCP/UDP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketEventKind {
+    Added,
+    Removed,
+}
+
+/// Evento di apertura o chiusura di una porta/connessione.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketEvent {
+    pub tick_ms: u64,
+    pub kind: SocketEventKind,
+    pub socket: SocketInfo,
+}
+
+type SocketKey = (u8, String, u16, String, u16, u8, u32);
+
+fn socket_key(s: &SocketInfo) -> SocketKey {
+    let proto = match s.protocol {
+        SocketProtocol::Tcp => 6,
+        SocketProtocol::Udp => 17,
+    };
+    let rem = s.remote_addr.map_or_else(String::new, |a| a.to_string());
+    let rem_p = s.remote_port.unwrap_or(0);
+    let st = match s.state {
+        Some(TcpState::Closed) => 1,
+        Some(TcpState::Listening) => 2,
+        Some(TcpState::SynSent) => 3,
+        Some(TcpState::SynReceived) => 4,
+        Some(TcpState::Established) => 5,
+        Some(TcpState::TimeWait) => 11,
+        Some(_) => 99,
+        None => 0,
+    };
+    (proto, s.local_addr.to_string(), s.local_port, rem, rem_p, st, s.pid)
+}
+
+/// Tracciatore leggero dei delta TCP/UDP (Sysmon-lite senza driver né sniffer).
+pub struct SocketDeltaTracker {
+    prev: Vec<SocketInfo>,
+    prev_keys: BTreeSet<SocketKey>,
+    initialized: bool,
+    pub events: Vec<SocketEvent>,
+    max_events: usize,
+}
+
+impl Default for SocketDeltaTracker {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl SocketDeltaTracker {
+    pub fn new(max_events: usize) -> Self {
+        Self { prev: Vec::new(), prev_keys: BTreeSet::new(), initialized: false, events: Vec::new(), max_events }
+    }
+
+    /// Aggiorna lo stato e registra i nuovi socket aperti/chiusi rispetto all'ultimo campione.
+    pub fn update(&mut self, current: &[SocketInfo], tick_ms: u64) -> usize {
+        let cur_keys: BTreeSet<SocketKey> = current.iter().map(socket_key).collect();
+        let mut added = 0usize;
+        let prev = core::mem::take(&mut self.prev);
+        if self.initialized {
+            for s in current {
+                let k = socket_key(s);
+                if !self.prev_keys.contains(&k) {
+                    self.push(SocketEvent { tick_ms, kind: SocketEventKind::Added, socket: s.clone() });
+                    added += 1;
+                }
+            }
+            for s in &prev {
+                let k = socket_key(s);
+                if !cur_keys.contains(&k) {
+                    self.push(SocketEvent { tick_ms, kind: SocketEventKind::Removed, socket: s.clone() });
+                    added += 1;
+                }
+            }
+        } else {
+            self.initialized = true;
+        }
+        self.prev = current.to_vec();
+        self.prev_keys = cur_keys;
+        added
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    fn push(&mut self, ev: SocketEvent) {
+        self.events.push(ev);
+        if self.events.len() > self.max_events {
+            let extra = self.events.len() - self.max_events;
+            self.events.drain(..extra);
+        }
+    }
+}
 
 const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
 

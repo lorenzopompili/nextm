@@ -8,6 +8,7 @@ pub mod disk;
 pub mod inspect;
 pub mod level;
 pub mod net;
+pub mod pe;
 pub mod ram;
 pub mod saturation;
 pub mod smooth;

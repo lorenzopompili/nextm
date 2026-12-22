@@ -5,6 +5,30 @@ Tutte le modifiche rilevanti di nextm sono annotate in questo file.
 Il formato segue [Keep a Changelog](https://keepachangelog.com/it-IT/1.1.0/) e il progetto usa il
 [versionamento semantico](https://semver.org/lang/it/).
 
+## [0.2.0] - 2026-12-22
+
+### Aggiunto
+- **Architettura Unificata KISS con Sidebar Hamburger**: una sola finestra principale con voci `Processi`, `Rete` (`Connessioni`, `Feed Live`, `Interfacce & IP`), `Sistema` (`Servizi`, `Avvio`, `Dischi & SMART`, `Privacy (Mic/Cam)`, `Eventi & Crash`), `Strumenti` (`ClickPaste`, `Tieni Sveglio`, `Azioni rapide`, `Diagnostica`), `Impostazioni`, **`Cerca ovunque`** e `Info`.
+- **Dettagli Processo a 7 Schede (`proc_detail_win.rs`)**: `Panoramica` (cmdline, CWD, priorità, affinità, EcoQoS, sospendi/termina albero), `PE` (parser puro Rust, ASLR/DEP/CFG, import/DLL mancanti), `Ambiente` (PEB), `Thread` (`KWAIT_REASON`), `Moduli DLL`, `Handle` (scansione asincrona) e **`Servizi & Socket`** (esplosione `svchost.exe`, chiusura TCP IPv4 e **connessioni dei processi figli / albero terminale**).
+- **ClickPaste Nativo con Icona Tray Dedicata**: digitazione degli appunti come tasti reali con campi numerici editabili a mano (`ms/char`, ritardo avvio, max caratteri), modalità a capo configurabile, stop immediato **`Win+Esc` / `Esc`**, mirino Finestra→campo compatto `220×220` con Z-order walk (zero sfarfallio barra di Windows 11).
+- **Cerca ovunque Inline (`Ctrl+K`)**: voce dedicata sotto `Impostazioni`, zero popup extra; cerca simultaneamente su processi, `:porte` esatte, reti/IP/DNS/MAC/SSID, file bloccati (Lock Finder `C:\...`), servizi, avvio, dischi, privacy Mic/Cam, eventi/crash e viste.
+- **Rete Avanzata (`Interfacce & IP` & `Feed Live`)**: card KPI strutturate (IP pubblico Internet via `winhttp.dll` solo su richiesta, Gateway + ping, DNS + ping), separazione netta tra schede fisiche e virtuali/VPN/Tunnel (niente più `100000 Mbps` fuorvianti), `DHCP/Statico`, `MTU`, `MAC`, `Copia riepilogo` e `Copia feed` sul feed TCP/UDP live.
+- **Monitoraggio Sistema & Strumenti Inline**: `Dischi & SMART` (NVMe `CreateFileW`), `Privacy (Mic/Cam)` (ConsentStore), `Eventi & Crash` (Event Log), `Tieni Sveglio (Caffeine)` con durata editabile a mano, `Azioni rapide` (Mirino, Flush DNS, Copia IP), `Diagnostica` (Spike Snapshot, Processi Lampo, Diff Installer), toggle extra per il riquadro hover e pulsanti `? Info` su ogni vista.
+- **Tooltip Flottanti Nativi (`ui_hint.rs`)**: suggerimenti contestuali specifici su tutti i controlli senza `comctl32.dll`.
+- **Mirino anche su `Rete → Connessioni`**: apre `Dettaglio processo` direttamente sulla scheda `Servizi & Socket`.
+
+### Modificato
+- **Aggiornamento Stack Rust e Dipendenze**: toolchain aggiornata a **Rust `1.100.1`** (Edition 2024), **`windows-sys` `0.101.0`**, **`windows-link` `0.101.0`**, **`winresource` `0.1.34`**, e `tools/xtask` allineato a `workspace.lints` / `workspace.dependencies`.
+- **Menu Tasto Destro Tray**: riallineato 1:1 con la sidebar e arricchito con `Azioni rapide` (`Mirino Finestra → Dettagli`, `Mirino Finestra → Connessioni`, `ClickPaste`, `Tieni Sveglio`, `Flush DNS`, `Copia IP locale`).
+- **Lingua Interfaccia**: `Auto (OS)` indica ora esplicitamente `(Auto: IT)` / `(Auto: EN)` e invalida subito la cache di `Cerca ovunque` al cambio lingua.
+
+### Corretto
+- **Hover Popup vs Menu Tasto Destro**: aggiunta la guardia `MENU_OPEN` (`MenuOpenGuard`) per impedire all'hover di sovrapporsi al menu contestuale.
+- **Scrollbar Inline Trascinabile**: aggiunto supporto completo a click/drag e salto sul binario in `Feed Live` e in tutte le altre clip inline.
+- **Title Bar e `X` Standard Windows 11**: rimosso `WS_EX_TOOLWINDOW` da `Dettaglio processo`.
+- **Overlap `EDIT` su `? Info` & Deduplica `dwmapi.dll`**: riposizionamento controllato dei campi editabili con `SWP_NOCOPYBITS` e rimosse le copie duplicate di `apply_dwm_styling` in `hover.rs` e `inspect_win.rs`.
+- **Hardening Import & Dimensione**: rimossa `HashMap` in `proc_detail_win.rs` (sostituita con BFS su `Vec`) mantenendo esattamente le **15 DLL statiche di sistema** (zero `bcryptprimitives.dll`).
+
 ## [0.1.9] - 2026-12-22
 
 ### Corretto

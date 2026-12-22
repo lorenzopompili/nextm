@@ -22,16 +22,14 @@ use core::cell::{Cell, RefCell};
 use core::mem::zeroed;
 use core::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, IntersectClipRect,
     InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC, SRCCOPY,
     SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW, UpdateWindow,
 };
-use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
     MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
@@ -103,6 +101,24 @@ pub struct HoverSnapshot {
 
     pub cpu_throttled: bool,
     pub cpu_mhz: Option<u32>,
+
+    pub net_diag_active: bool,
+    pub net_wifi_ssid: Option<String>,
+    pub net_wifi_signal: Option<u32>,
+    pub net_gw_rtt_ms: Option<u32>,
+    pub net_dns_rtt_ms: Option<u32>,
+
+    pub privacy_active: bool,
+    pub mic_apps: Vec<String>,
+    pub cam_apps: Vec<String>,
+
+    pub smart_active: bool,
+    pub smart_drives: Vec<(u32, u8, i32)>,
+
+    pub health_active: bool,
+    pub health_hung: usize,
+    pub health_leaks: usize,
+    pub health_orphans: usize,
 }
 
 impl Default for HoverSnapshot {
@@ -152,6 +168,20 @@ impl Default for HoverSnapshot {
             vram_total_mb: None,
             cpu_throttled: false,
             cpu_mhz: None,
+            net_diag_active: false,
+            net_wifi_ssid: None,
+            net_wifi_signal: None,
+            net_gw_rtt_ms: None,
+            net_dns_rtt_ms: None,
+            privacy_active: false,
+            mic_apps: Vec::new(),
+            cam_apps: Vec::new(),
+            smart_active: false,
+            smart_drives: Vec::new(),
+            health_active: false,
+            health_hung: 0,
+            health_leaks: 0,
+            health_orphans: 0,
         }
     }
 }
@@ -205,6 +235,7 @@ enum GroupKind {
     Gpu,
     Temp,
     Disks,
+    Extras,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -507,7 +538,7 @@ impl HoverWindow {
 
         unsafe {
             if self.is_dark != Some(is_dark) || mon_changed {
-                apply_dwm_styling(self.hwnd, is_dark);
+                crate::sys::ui_theme::apply_dwm_styling(self.hwnd, is_dark);
                 self.is_dark = Some(is_dark);
             }
             if !was_visible || anchor_moved || size_changed || mon_changed {
@@ -554,23 +585,6 @@ impl Drop for HoverWindow {
     }
 }
 
-unsafe fn apply_dwm_styling(hwnd: HWND, is_dark: bool) {
-    let dwm = LoadLibraryExW(wide!("dwmapi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if dwm.is_null() {
-        return;
-    }
-    let p = GetProcAddress(dwm, c"DwmSetWindowAttribute".as_ptr().cast());
-    if let Some(set_attr) = p {
-        type FnDwmSetWindowAttribute = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
-        let set_attr: FnDwmSetWindowAttribute = core::mem::transmute(set_attr);
-        let corner: u32 = 2; // DWMWCP_ROUND
-        set_attr(hwnd, 33, (&raw const corner).cast(), size_of::<u32>() as u32);
-        let dark: u32 = if is_dark { 1 } else { 0 };
-        set_attr(hwnd, 20, (&raw const dark).cast(), size_of::<u32>() as u32);
-    }
-    FreeLibrary(dwm);
-}
-
 fn top_procs_row_count(len: usize, max_items: usize) -> usize {
     if len == 0 || max_items == 0 {
         0
@@ -581,8 +595,30 @@ fn top_procs_row_count(len: usize, max_items: usize) -> usize {
     }
 }
 
+fn extras_line_count(data: &HoverSnapshot) -> usize {
+    let mut lines = 0;
+    if data.net_diag_active {
+        if data.net_wifi_ssid.is_some() {
+            lines += 1;
+        }
+        if data.net_gw_rtt_ms.is_some() || data.net_dns_rtt_ms.is_some() {
+            lines += 1;
+        }
+    }
+    if data.privacy_active {
+        lines += 1;
+    }
+    if data.smart_active {
+        lines += data.smart_drives.len().min(3);
+    }
+    if data.health_active {
+        lines += 1;
+    }
+    lines
+}
+
 fn active_groups(data: &HoverSnapshot) -> Vec<GroupKind> {
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(7);
     if data.cpu_active || !data.top_cpu_procs.is_empty() {
         out.push(GroupKind::Cpu);
     }
@@ -602,6 +638,9 @@ fn active_groups(data: &HoverSnapshot) -> Vec<GroupKind> {
     }
     if data.disk_space_active && !data.mounted_disks.is_empty() {
         out.push(GroupKind::Disks);
+    }
+    if extras_line_count(data) > 0 {
+        out.push(GroupKind::Extras);
     }
     out
 }
@@ -644,6 +683,7 @@ fn group_base_width(kind: GroupKind, data: &HoverSnapshot) -> f32 {
             if wide_gpu || wide_disk { 340.0 } else { 300.0 }
         }
         GroupKind::Disks => 480.0,
+        GroupKind::Extras => 340.0,
     }
 }
 
@@ -749,6 +789,12 @@ fn measure_group(kind: GroupKind, data: &HoverSnapshot, st: &LayoutStyle) -> i32
         GroupKind::Disks => {
             h += st.line_h;
             h += data.mounted_disks.len() as i32 * st.line_h;
+        }
+        GroupKind::Extras => {
+            let n = extras_line_count(data);
+            if n > 0 {
+                h += st.line_h * (1 + n as i32);
+            }
         }
     }
     h
@@ -1528,6 +1574,108 @@ unsafe fn paint_group(ctx: &PaintCtx<'_>, g: &PlacedGroup, data: &HoverSnapshot)
                 cur_y += st.line_h;
             }
         }
+        GroupKind::Extras => {
+            SelectObject(mem_dc, c.font_title);
+            SetTextColor(mem_dc, c.text_bright);
+            let title = if data.is_it { wide!("Monitoraggio extra") } else { wide!("Extra monitoring") };
+            TextOutW(mem_dc, pad_x, cur_y, title.as_ptr(), (title.len().saturating_sub(1)) as i32);
+            cur_y += st.line_h;
+
+            SelectObject(mem_dc, c.font_body);
+            if data.net_diag_active {
+                if let Some(ssid) = &data.net_wifi_ssid {
+                    SetTextColor(mem_dc, c.text_normal);
+                    let mut buf = WBuf::<160>::new();
+                    buf.push_str("Wi-Fi: ");
+                    buf.push_str(truncate_utf8(ssid, 24));
+                    if let Some(sig) = data.net_wifi_signal {
+                        buf.push_str(" (");
+                        buf.push_u32(sig);
+                        buf.push_str("%)");
+                    }
+                    TextOutW(mem_dc, sub_pad, cur_y, buf.as_slice().as_ptr(), buf.as_slice().len() as i32);
+                    cur_y += st.line_h;
+                }
+                if data.net_gw_rtt_ms.is_some() || data.net_dns_rtt_ms.is_some() {
+                    SetTextColor(mem_dc, c.text_normal);
+                    let mut buf = WBuf::<160>::new();
+                    buf.push_str("Ping: GW ");
+                    match data.net_gw_rtt_ms {
+                        Some(ms) => {
+                            buf.push_u32(ms);
+                            buf.push_str(" ms");
+                        }
+                        None => buf.push_str("—"),
+                    }
+                    buf.push_str(" · 1.1.1.1 ");
+                    match data.net_dns_rtt_ms {
+                        Some(ms) => {
+                            buf.push_u32(ms);
+                            buf.push_str(" ms");
+                        }
+                        None => buf.push_str("—"),
+                    }
+                    TextOutW(mem_dc, sub_pad, cur_y, buf.as_slice().as_ptr(), buf.as_slice().len() as i32);
+                    cur_y += st.line_h;
+                }
+            }
+            if data.privacy_active {
+                let any_active = !data.mic_apps.is_empty() || !data.cam_apps.is_empty();
+                SetTextColor(mem_dc, if any_active { c.text_amber } else { c.text_dim });
+                let mut buf = WBuf::<192>::new();
+                if !any_active {
+                    buf.push_str(if data.is_it { "Mic / Webcam: idle" } else { "Mic / Camera: idle" });
+                } else {
+                    if !data.mic_apps.is_empty() {
+                        buf.push_str("Mic: ");
+                        buf.push_str(truncate_utf8(&data.mic_apps[0], 18));
+                    }
+                    if !data.cam_apps.is_empty() {
+                        if !data.mic_apps.is_empty() {
+                            buf.push_str(" · ");
+                        }
+                        buf.push_str("Cam: ");
+                        buf.push_str(truncate_utf8(&data.cam_apps[0], 18));
+                    }
+                }
+                TextOutW(mem_dc, sub_pad, cur_y, buf.as_slice().as_ptr(), buf.as_slice().len() as i32);
+                cur_y += st.line_h;
+            }
+            if data.smart_active {
+                for &(idx, life, temp) in data.smart_drives.iter().take(3) {
+                    let warn = life < 20 || temp >= 70;
+                    SetTextColor(mem_dc, if warn { c.text_amber } else { c.text_normal });
+                    let mut buf = WBuf::<128>::new();
+                    buf.push_str("NVMe");
+                    buf.push_u32(idx);
+                    buf.push_str(": ");
+                    buf.push_u32(u32::from(life));
+                    buf.push_str(if data.is_it { "% vita · " } else { "% life · " });
+                    if temp < 0 {
+                        buf.push(b'-' as u16);
+                        buf.push_u32(temp.unsigned_abs());
+                    } else {
+                        buf.push_u32(temp as u32);
+                    }
+                    buf.push_str("°C");
+                    TextOutW(mem_dc, sub_pad, cur_y, buf.as_slice().as_ptr(), buf.as_slice().len() as i32);
+                    cur_y += st.line_h;
+                }
+            }
+            if data.health_active {
+                let any_warn = data.health_hung > 0 || data.health_leaks > 0 || data.health_orphans > 0;
+                SetTextColor(mem_dc, if any_warn { c.text_amber } else { c.text_dim });
+                let mut buf = WBuf::<160>::new();
+                buf.push_str(if data.is_it { "Salute: " } else { "Health: " });
+                buf.push_u32(data.health_hung as u32);
+                buf.push_str(if data.is_it { " blocc. · " } else { " hung · " });
+                buf.push_u32(data.health_leaks as u32);
+                buf.push_str(" leak · ");
+                buf.push_u32(data.health_orphans as u32);
+                buf.push_str(if data.is_it { " orf." } else { " orph." });
+                TextOutW(mem_dc, sub_pad, cur_y, buf.as_slice().as_ptr(), buf.as_slice().len() as i32);
+            }
+        }
     }
 }
 
@@ -1742,5 +1890,32 @@ mod tests {
         let ltiny = compute_layout_in_work(&snap_192, tiny_192);
         assert!(ltiny.width <= 800 - 32);
         assert!(ltiny.height <= 560 - 32);
+    }
+
+    #[test]
+    fn extras_group_respects_toggles_and_fits_work_area() {
+        let base = HoverSnapshot::default();
+        assert_eq!(extras_line_count(&base), 0);
+        assert!(!active_groups(&base).contains(&GroupKind::Extras));
+
+        let mut with_extras = full_featured_snapshot(144);
+        with_extras.net_diag_active = true;
+        with_extras.net_wifi_ssid = Some("OfficeWiFi".into());
+        with_extras.net_wifi_signal = Some(82);
+        with_extras.net_gw_rtt_ms = Some(2);
+        with_extras.net_dns_rtt_ms = Some(14);
+        with_extras.privacy_active = true;
+        with_extras.mic_apps = vec!["Zoom.exe".into()];
+        with_extras.smart_active = true;
+        with_extras.smart_drives = vec![(0, 96, 41)];
+        with_extras.health_active = true;
+        with_extras.health_leaks = 1;
+        assert_eq!(extras_line_count(&with_extras), 5);
+        assert!(active_groups(&with_extras).contains(&GroupKind::Extras));
+
+        let laptop = RECT { left: 0, top: 0, right: 1920, bottom: 1008 };
+        let layout = compute_layout_in_work(&with_extras, laptop);
+        assert!(layout.width <= 1920 - 24);
+        assert!(layout.height <= 1008 - 24);
     }
 }

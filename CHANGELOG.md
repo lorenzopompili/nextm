@@ -5,6 +5,14 @@ Tutte le modifiche rilevanti di nextm sono annotate in questo file.
 Il formato segue [Keep a Changelog](https://keepachangelog.com/it-IT/1.1.0/) e il progetto usa il
 [versionamento semantico](https://semver.org/lang/it/).
 
+## [0.1.9] - 2026-12-22
+
+### Corretto
+- **Crash per Rientranza `RefCell` nella Finestra di Ispezione (`inspect_win.rs`)**: eliminate tutte le chiamate bloccanti `STATE.borrow()` / `STATE.borrow_mut()` in favore di helper rientranza-sicuri (`with_state`, `with_state_mut`, `try_borrow_mut`). Spostate fuori dai borrow mutabili le invocazioni Win32 sincrone che generano messaggi rientranti (`SetWindowTextW` su doppio clic che scatenava `WM_COMMAND`/`EN_CHANGE`, `ShowWindow` della casella di ricerca e su `VK_ESCAPE`, `SetWindowPos` di `search_edit` con caching delle coordinate in `search_edit_rect`, `SendMessageW(WM_SETFONT)` e `SetWindowPos` su cambio DPI).
+- **Prevenzione Panic su Viewport Compatto (`scrollbar_thumb_height`)**: sostituiti tutti e tre i `.clamp(...)` del cursore scrollbar con la funzione sicura `scrollbar_thumb_height`, che garantisce `min <= max` anche quando la finestra viene ridotta a un'altezza inferiore al minimo dello thumb.
+- **Chiusura Asincrona Sicura su `After::Exit` (`app.rs`)**: sostituita la `DestroyWindow(hwnd)` sincrona con `PostMessageW(hwnd, MSG_EXIT, 0, 0)` per evitare di distruggere `InspectWindow` mentre `inspect_wndproc` è ancora attivo sullo stack.
+- **Robustezza Rientranza Finestra Hover (`hover.rs`)**: convertiti i borrow di `CURRENT_DATA` e `HOVER_FONTS` in `try_borrow_mut` in `hover_wndproc`, `hide`, `apply_snapshot_on_monitor`, `drop` e `paint_hover`.
+
 ## [0.1.8] - 2026-11-30
 
 ### Corretto

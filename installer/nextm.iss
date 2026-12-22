@@ -3,7 +3,7 @@
 
 #define MyAppName "nextm"
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.8"
+#define MyAppVersion "0.1.9"
 #endif
 #define MyAppPublisher "Lorenzo Pompili"
 #define MyAppURL "https://github.com/lorenzopompili/nextm"

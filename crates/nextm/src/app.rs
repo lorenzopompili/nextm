@@ -36,8 +36,9 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetCursorPos, KillTimer, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE,
-    PostQuitMessage, SPI_SETHIGHCONTRAST, SetCoalescableTimer, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
+    PostMessageW, PostQuitMessage, SPI_SETHIGHCONTRAST, SetCoalescableTimer, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_POWERBROADCAST,
+    WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::settings::{
@@ -527,7 +528,8 @@ pub fn execute_command(cmd: u32) {
         }
         Some(After::Exit) => {
             if let Some(hwnd) = with_app(|a| a.hwnd) {
-                unsafe { DestroyWindow(hwnd) };
+                // Chiusura asincrona: evita di distruggere InspectWindow mentre inspect_wndproc è nello stack.
+                unsafe { PostMessageW(hwnd, MSG_EXIT.load(Ordering::Relaxed), 0, 0) };
             }
         }
         _ => {}

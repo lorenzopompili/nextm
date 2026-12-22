@@ -357,6 +357,7 @@ struct InspectState {
     edit_brush_dark: HBRUSH,
     edit_brush_light: HBRUSH,
     icon_96: HICON,
+    search_edit_rect: (i32, i32, i32, i32),
 }
 
 impl InspectState {
@@ -404,6 +405,43 @@ impl Drop for InspectState {
 
 thread_local! {
     static STATE: RefCell<Option<InspectState>> = const { RefCell::new(None) };
+}
+
+/// Accesso rientranza-sicuro in sola lettura a `STATE` (evita panic `RefCell already mutably borrowed`).
+fn with_state<R>(f: impl FnOnce(&InspectState) -> R) -> Option<R> {
+    STATE.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(f)))
+}
+
+/// Accesso rientranza-sicuro in scrittura a `STATE` (evita panic `RefCell already borrowed`).
+fn with_state_mut<R>(f: impl FnOnce(&mut InspectState) -> R) -> Option<R> {
+    STATE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Calcola l'altezza del thumb della scrollbar senza mai violare `min <= max` su `clamp`.
+#[inline]
+fn scrollbar_thumb_height(viewport_h: i32, total_h: i32, min_h: i32) -> i32 {
+    if viewport_h <= 0 || total_h <= 0 {
+        return 0;
+    }
+    let raw = (((viewport_h as f32) / (total_h as f32)) * viewport_h as f32) as i32;
+    let clamped_min = min_h.max(1).min(viewport_h);
+    raw.clamp(clamped_min, viewport_h)
+}
+
+/// Mostra o nasconde la casella di ricerca fuori da ogni borrow di `STATE`.
+fn sync_search_edit_visibility(search_edit: HWND, visible: bool) {
+    if !search_edit.is_null() {
+        unsafe { ShowWindow(search_edit, if visible { SW_SHOW } else { SW_HIDE }) };
+    }
+}
+
+/// Sposta/ridimensiona la casella di ricerca fuori da ogni borrow di `STATE`.
+fn apply_search_edit_bounds(search_edit: HWND, rect: (i32, i32, i32, i32)) {
+    if !search_edit.is_null() {
+        unsafe {
+            SetWindowPos(search_edit, null_mut(), rect.0, rect.1, rect.2, rect.3, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 impl InspectState {
@@ -1667,16 +1705,14 @@ impl InspectState {
         }
     }
 
-    fn set_active_tab(&mut self, tab: InspectTab) {
+    /// Cambia scheda attiva e restituisce `(search_edit, visible)` da applicare dopo aver
+    /// rilasciato il borrow su `STATE`, evitando rientranze sincrone da `ShowWindow`.
+    fn set_active_tab(&mut self, tab: InspectTab) -> Option<(HWND, bool)> {
         if self.active_tab == tab {
-            return;
+            return None;
         }
         self.active_tab = tab;
-        if tab == InspectTab::Info || tab == InspectTab::Settings {
-            unsafe { ShowWindow(self.search_edit, SW_HIDE) };
-        } else {
-            unsafe { ShowWindow(self.search_edit, SW_SHOW) };
-        }
+        let show_search = tab != InspectTab::Info && tab != InspectTab::Settings;
         self.sort_col = match tab {
             InspectTab::Processes => 2,
             _ => 0,
@@ -1691,6 +1727,7 @@ impl InspectState {
             self.apply_filter();
             self.clamp_scroll();
         }
+        Some((self.search_edit, show_search))
     }
 
     fn client_dimensions(&self) -> (i32, i32) {
@@ -2013,10 +2050,13 @@ impl InspectWindow {
                 edit_brush_dark: CreateSolidBrush(0x002B2B2B),
                 edit_brush_light: CreateSolidBrush(0x00FFFFFF),
                 icon_96: LoadImageW(instance, make_int_resource(1), IMAGE_ICON, 96, 96, LR_DEFAULTCOLOR) as HICON,
+                search_edit_rect: (edit_x, edit_y, edit_w, edit_h),
             };
 
             STATE.with(|cell| {
-                *cell.borrow_mut() = Some(state);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = Some(state);
+                }
             });
 
             apply_dwm_styling(hwnd, true);
@@ -2034,26 +2074,27 @@ impl InspectWindow {
     }
 
     pub fn show(&mut self, is_dark: bool) {
-        STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                st.is_dark = is_dark;
-                st.reload_data();
-                if st.active_tab == InspectTab::Startup {
-                    st.reload_startup();
-                }
+        with_state_mut(|st| {
+            st.is_dark = is_dark;
+            st.reload_data();
+            if st.active_tab == InspectTab::Startup {
+                st.reload_startup();
             }
         });
         self.present_window(is_dark);
     }
 
     pub fn show_tab(&mut self, tab: InspectTab, is_dark: bool) {
-        STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                st.is_dark = is_dark;
-                st.set_active_tab(tab);
-                st.reload_data();
-            }
-        });
+        let pending_vis = with_state_mut(|st| {
+            st.is_dark = is_dark;
+            let vis = st.set_active_tab(tab);
+            st.reload_data();
+            vis
+        })
+        .flatten();
+        if let Some((edit, visible)) = pending_vis {
+            sync_search_edit_visibility(edit, visible);
+        }
         self.present_window(is_dark);
     }
 
@@ -2065,15 +2106,11 @@ impl InspectWindow {
             }
         } else {
             let mon = crate::sys::shell::monitor_for_window(self.hwnd);
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut()
-                    && st.dpi != mon.dpi
-                {
-                    unsafe {
-                        apply_inspect_dpi(self.hwnd, st, mon.dpi);
-                    }
-                }
-            });
+            let pending =
+                with_state_mut(|st| (st.dpi != mon.dpi).then(|| prepare_inspect_dpi(self.hwnd, st, mon.dpi))).flatten();
+            if let Some((edit, font, rect)) = pending {
+                apply_prepared_dpi_ui(edit, font, rect);
+            }
         }
     }
 
@@ -2096,10 +2133,8 @@ impl InspectWindow {
             KillTimer(self.hwnd, TIMER_REFRESH);
             ShowWindow(self.hwnd, SW_HIDE);
         }
-        STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                st.release_memory();
-            }
+        with_state_mut(|st| {
+            st.release_memory();
         });
     }
 
@@ -2113,17 +2148,15 @@ impl InspectWindow {
     }
 
     pub fn update_strings(&mut self, s: &'static Strings) {
-        let mut search_edit = null_mut();
-        STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                st.s = s;
-                st.reload_data();
-                if st.active_tab == InspectTab::Startup {
-                    st.reload_startup();
-                }
-                search_edit = st.search_edit;
+        let search_edit = with_state_mut(|st| {
+            st.s = s;
+            st.reload_data();
+            if st.active_tab == InspectTab::Startup {
+                st.reload_startup();
             }
-        });
+            st.search_edit
+        })
+        .unwrap_or(null_mut());
         unsafe {
             let title = if crate::sys::elevation::is_elevated() { s.inspect_title_admin } else { s.inspect_title };
             SetWindowTextW(self.hwnd, title.as_ptr());
@@ -2144,7 +2177,9 @@ impl Drop for InspectWindow {
             }
         }
         STATE.with(|cell| {
-            *cell.borrow_mut() = None;
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = None;
+            }
         });
     }
 }
@@ -2176,20 +2211,29 @@ fn target_inspect_size(dpi: u32, work: RECT) -> (i32, i32) {
     (w, h)
 }
 
-unsafe fn apply_inspect_dpi(hwnd: HWND, st: &mut InspectState, new_dpi: u32) {
+/// Aggiorna DPI e font in memoria e restituisce i comandi UI da applicare fuori dal borrow di `STATE`.
+fn prepare_inspect_dpi(hwnd: HWND, st: &mut InspectState, new_dpi: u32) -> (HWND, HFONT, (i32, i32, i32, i32)) {
     let new_dpi = new_dpi.max(96);
     st.dpi = new_dpi;
-    st.fonts.update_dpi(new_dpi);
-    SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
-    let mut rc: RECT = zeroed();
-    GetClientRect(hwnd, &mut rc);
+    unsafe { st.fonts.update_dpi(new_dpi) };
+    let mut rc: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
     let w = rc.right;
     let top_h = st.top_bar_height();
     let edit_h = st.scale(26);
     let edit_w = st.scale(200).min((w / 4).max(80)).max(120);
     let edit_x = (w - edit_w - st.scale(14)).max(0);
     let edit_y = (top_h - edit_h) / 2;
-    SetWindowPos(st.search_edit, null_mut(), edit_x, edit_y, edit_w, edit_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    let rect = (edit_x, edit_y, edit_w, edit_h);
+    st.search_edit_rect = rect;
+    (st.search_edit, st.fonts.body, rect)
+}
+
+fn apply_prepared_dpi_ui(search_edit: HWND, font: HFONT, rect: (i32, i32, i32, i32)) {
+    if !search_edit.is_null() {
+        unsafe { SendMessageW(search_edit, WM_SETFONT, font as WPARAM, 1) };
+        apply_search_edit_bounds(search_edit, rect);
+    }
 }
 
 unsafe fn sync_inspect_bounds_and_dpi(hwnd: HWND, show_window: bool) {
@@ -2203,13 +2247,10 @@ unsafe fn sync_inspect_bounds_and_dpi(hwnd: HWND, show_window: bool) {
     let work_w = (work_area.right - work_area.left).max(400);
     let work_h = (work_area.bottom - work_area.top).max(320);
 
-    STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut()
-            && st.dpi != dpi
-        {
-            apply_inspect_dpi(hwnd, st, dpi);
-        }
-    });
+    let pending_dpi = with_state_mut(|st| (st.dpi != dpi).then(|| prepare_inspect_dpi(hwnd, st, dpi))).flatten();
+    if let Some((edit, font, rect)) = pending_dpi {
+        apply_prepared_dpi_ui(edit, font, rect);
+    }
 
     let min_w = ((980 * dpi as i32) / 96).min(work_w - 40);
     let min_h = ((640 * dpi as i32) / 96).min(work_h - 40);
@@ -2249,13 +2290,10 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     SetWindowPos(hwnd, null_mut(), r.left, r.top, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    unsafe {
-                        apply_inspect_dpi(hwnd, st, new_dpi);
-                    }
-                }
-            });
+            let pending = with_state_mut(|st| prepare_inspect_dpi(hwnd, st, new_dpi));
+            if let Some((edit, font, rect)) = pending {
+                apply_prepared_dpi_ui(edit, font, rect);
+            }
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
         }
@@ -2268,12 +2306,9 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
-            let (dark, brush) = STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|s| (s.is_dark, if s.is_dark { s.edit_brush_dark } else { s.edit_brush_light }))
-                    .unwrap_or((true, null_mut()))
-            });
+            let (dark, brush) =
+                with_state(|s| (s.is_dark, if s.is_dark { s.edit_brush_dark } else { s.edit_brush_light }))
+                    .unwrap_or((true, null_mut()));
             if dark {
                 SetTextColor(hdc, 0x00E0E0E0);
                 SetBkColor(hdc, 0x002B2B2B);
@@ -2296,15 +2331,18 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
             let _h = ((lparam >> 16) & 0xFFFF) as i32;
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let edit_w = st.scale(220).min(w - st.scale(550)).max(st.scale(120));
-                    let edit_x = w - edit_w - st.scale(14);
-                    let edit_h = st.scale(26);
-                    let edit_y = (st.top_bar_height() - edit_h) / 2;
-                    unsafe { SetWindowPos(st.search_edit, null_mut(), edit_x, edit_y, edit_w, edit_h, SWP_NOZORDER) };
-                }
+            let edit_move = with_state_mut(|st| {
+                let edit_w = st.scale(220).min(w - st.scale(550)).max(st.scale(120));
+                let edit_x = w - edit_w - st.scale(14);
+                let edit_h = st.scale(26);
+                let edit_y = (st.top_bar_height() - edit_h) / 2;
+                let rect = (edit_x, edit_y, edit_w, edit_h);
+                st.search_edit_rect = rect;
+                (st.search_edit, rect)
             });
+            if let Some((edit, rect)) = edit_move {
+                apply_search_edit_bounds(edit, rect);
+            }
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
         }
@@ -2313,17 +2351,15 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             if id == IDC_SEARCH && code == 0x0300 {
                 // EN_CHANGE
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let len = GetWindowTextLengthW(st.search_edit) as usize;
-                        let mut buf = vec![0u16; len + 1];
-                        GetWindowTextW(st.search_edit, buf.as_mut_ptr(), (len + 1) as i32);
-                        buf.truncate(len);
-                        st.filter_text = String::from_utf16_lossy(&buf);
-                        st.scroll_y = 0;
-                        st.selected_index = None;
-                        st.apply_filter();
-                    }
+                with_state_mut(|st| {
+                    let len = GetWindowTextLengthW(st.search_edit) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    GetWindowTextW(st.search_edit, buf.as_mut_ptr(), (len + 1) as i32);
+                    buf.truncate(len);
+                    st.filter_text = String::from_utf16_lossy(&buf);
+                    st.scroll_y = 0;
+                    st.selected_index = None;
+                    st.apply_filter();
                 });
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -2331,11 +2367,7 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.reload_data();
-                    }
-                });
+                with_state_mut(InspectState::reload_data);
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -2344,12 +2376,10 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let delta = ((wparam >> 16) as i16) as i32;
             let mut rc: RECT = unsafe { zeroed() };
             unsafe { GetClientRect(hwnd, &mut rc) };
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    let line_h = st.row_height();
-                    let max_s = st.max_scroll_y(rc.bottom);
-                    st.scroll_y = (st.scroll_y - (delta / 120) * line_h * 3).clamp(0, max_s);
-                }
+            with_state_mut(|st| {
+                let line_h = st.row_height();
+                let max_s = st.max_scroll_y(rc.bottom);
+                st.scroll_y = (st.scroll_y - (delta / 120) * line_h * 3).clamp(0, max_s);
             });
             unsafe { InvalidateRect(hwnd, null(), 0) };
             0
@@ -2385,49 +2415,41 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_SETCURSOR => {
             let hit_test = (lparam & 0xFFFF) as u32;
             if hit_test == HTCLIENT {
-                let cursor = STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|st| {
-                            let top_h = st.top_bar_height();
-                            let hdr_h = st.header_height();
-                            if st.resizing_col.is_some()
-                                || (st.active_tab != InspectTab::Info
-                                    && st.active_tab != InspectTab::Settings
-                                    && (top_h..top_h + hdr_h).contains(&st.last_mouse_y)
-                                    && st.hover_col_sep.is_some())
-                            {
-                                IDC_SIZEWE
-                            } else if st.active_tab == InspectTab::Info {
-                                let x = st.last_mouse_x;
-                                let y = st.last_mouse_y;
-                                if ((st.info_author_rect.left..=st.info_author_rect.right).contains(&x)
-                                    && (st.info_author_rect.top..=st.info_author_rect.bottom).contains(&y))
-                                    || ((st.info_repo_rect.left..=st.info_repo_rect.right).contains(&x)
-                                        && (st.info_repo_rect.top..=st.info_repo_rect.bottom).contains(&y))
-                                    || ((st.info_update_btn_rect.left..=st.info_update_btn_rect.right).contains(&x)
-                                        && (st.info_update_btn_rect.top..=st.info_update_btn_rect.bottom).contains(&y))
-                                    || (st.info_download_btn_rect.right > 0
-                                        && (st.info_download_btn_rect.left..=st.info_download_btn_rect.right)
-                                            .contains(&x)
-                                        && (st.info_download_btn_rect.top..=st.info_download_btn_rect.bottom)
-                                            .contains(&y))
-                                    || (st.info_card2_author_rect.right > 0
-                                        && (st.info_card2_author_rect.left..=st.info_card2_author_rect.right)
-                                            .contains(&x)
-                                        && (st.info_card2_author_rect.top..=st.info_card2_author_rect.bottom)
-                                            .contains(&y))
-                                {
-                                    IDC_HAND
-                                } else {
-                                    IDC_ARROW
-                                }
-                            } else {
-                                IDC_ARROW
-                            }
-                        })
-                        .unwrap_or(IDC_ARROW)
-                });
+                let cursor = with_state(|st| {
+                    let top_h = st.top_bar_height();
+                    let hdr_h = st.header_height();
+                    if st.resizing_col.is_some()
+                        || (st.active_tab != InspectTab::Info
+                            && st.active_tab != InspectTab::Settings
+                            && (top_h..top_h + hdr_h).contains(&st.last_mouse_y)
+                            && st.hover_col_sep.is_some())
+                    {
+                        IDC_SIZEWE
+                    } else if st.active_tab == InspectTab::Info {
+                        let x = st.last_mouse_x;
+                        let y = st.last_mouse_y;
+                        if ((st.info_author_rect.left..=st.info_author_rect.right).contains(&x)
+                            && (st.info_author_rect.top..=st.info_author_rect.bottom).contains(&y))
+                            || ((st.info_repo_rect.left..=st.info_repo_rect.right).contains(&x)
+                                && (st.info_repo_rect.top..=st.info_repo_rect.bottom).contains(&y))
+                            || ((st.info_update_btn_rect.left..=st.info_update_btn_rect.right).contains(&x)
+                                && (st.info_update_btn_rect.top..=st.info_update_btn_rect.bottom).contains(&y))
+                            || (st.info_download_btn_rect.right > 0
+                                && (st.info_download_btn_rect.left..=st.info_download_btn_rect.right).contains(&x)
+                                && (st.info_download_btn_rect.top..=st.info_download_btn_rect.bottom).contains(&y))
+                            || (st.info_card2_author_rect.right > 0
+                                && (st.info_card2_author_rect.left..=st.info_card2_author_rect.right).contains(&x)
+                                && (st.info_card2_author_rect.top..=st.info_card2_author_rect.bottom).contains(&y))
+                        {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
+                    } else {
+                        IDC_ARROW
+                    }
+                })
+                .unwrap_or(IDC_ARROW);
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
                 return 1;
             }
@@ -2449,11 +2471,7 @@ unsafe extern "system" fn inspect_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_CLOSE => {
             KillTimer(hwnd, TIMER_REFRESH);
             ShowWindow(hwnd, SW_HIDE);
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.release_memory();
-                }
-            });
+            with_state_mut(InspectState::release_memory);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2515,9 +2533,10 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let h = rc.bottom;
 
     let mut needs_repaint = false;
+    let mut pending_edit_vis: Option<(HWND, bool)> = None;
 
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
 
         let top_h = st.top_bar_height();
@@ -2568,15 +2587,15 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
 
             for (idx, r) in st.tab_rects.iter().enumerate() {
                 if (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) {
-                    match idx {
+                    pending_edit_vis = match idx {
                         0 => st.set_active_tab(InspectTab::Processes),
                         1 => st.set_active_tab(InspectTab::Sockets),
                         2 => st.set_active_tab(InspectTab::Services),
                         3 => st.set_active_tab(InspectTab::Startup),
                         4 => st.set_active_tab(InspectTab::Settings),
                         5 => st.set_active_tab(InspectTab::Info),
-                        _ => {}
-                    }
+                        _ => None,
+                    };
                     needs_repaint = true;
                     return;
                 }
@@ -2616,8 +2635,7 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         if max_s > 0 && (w - sb_reserve..w).contains(&x) && (table_top..table_bottom).contains(&y) {
             let viewport_h = (table_bottom - table_top).max(1);
             let total_h = st.row_count() as i32 * row_h;
-            let thumb_h = (((viewport_h as f32) / (total_h as f32)) * viewport_h as f32) as i32;
-            let thumb_h = thumb_h.clamp(st.scale(24).max(20), viewport_h);
+            let thumb_h = scrollbar_thumb_height(viewport_h, total_h, st.scale(24).max(20));
             let avail = (viewport_h - thumb_h).max(1);
             let thumb_y = table_top + ((st.scroll_y as f32 / max_s as f32) * avail as f32) as i32;
 
@@ -2838,6 +2856,9 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
     });
 
+    if let Some((edit, visible)) = pending_edit_vis {
+        sync_search_edit_visibility(edit, visible);
+    }
     if needs_repaint {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
@@ -2849,8 +2870,11 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
     let h = rc.bottom;
 
     let mut switched = false;
+    let mut pending_edit_vis: Option<(HWND, bool)> = None;
+    let mut pending_search_text: Option<(HWND, String)> = None;
+
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
         if st.active_tab == InspectTab::Info || st.active_tab == InspectTab::Settings {
             return;
@@ -2900,28 +2924,22 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
                         if let Some(p) = st.procs.get(proc_idx) {
                             let pid = p.pid;
                             if p.sockets_count > 0 {
-                                st.set_active_tab(InspectTab::Sockets);
-                                st.filter_text = pid.to_string();
-                                unsafe {
-                                    let wstr: Vec<u16> =
-                                        st.filter_text.encode_utf16().chain(core::iter::once(0)).collect();
-                                    SetWindowTextW(st.search_edit, wstr.as_ptr());
-                                }
+                                pending_edit_vis = st.set_active_tab(InspectTab::Sockets);
+                                let q = pid.to_string();
+                                st.filter_text = q.clone();
                                 st.scroll_y = 0;
                                 st.selected_index = None;
                                 st.apply_filter();
+                                pending_search_text = Some((st.search_edit, q));
                                 switched = true;
                             } else if !p.services_summary.is_empty() {
-                                st.set_active_tab(InspectTab::Services);
-                                st.filter_text = pid.to_string();
-                                unsafe {
-                                    let wstr: Vec<u16> =
-                                        st.filter_text.encode_utf16().chain(core::iter::once(0)).collect();
-                                    SetWindowTextW(st.search_edit, wstr.as_ptr());
-                                }
+                                pending_edit_vis = st.set_active_tab(InspectTab::Services);
+                                let q = pid.to_string();
+                                st.filter_text = q.clone();
                                 st.scroll_y = 0;
                                 st.selected_index = None;
                                 st.apply_filter();
+                                pending_search_text = Some((st.search_edit, q));
                                 switched = true;
                             }
                         }
@@ -2944,15 +2962,13 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
                     SocketItem::Child { socket_idx } | SocketItem::Single { socket_idx } => {
                         if let Some(s) = st.sockets.get(socket_idx) {
                             let pid = s.pid;
-                            st.set_active_tab(InspectTab::Processes);
-                            st.filter_text = pid.to_string();
-                            unsafe {
-                                let wstr: Vec<u16> = st.filter_text.encode_utf16().chain(core::iter::once(0)).collect();
-                                SetWindowTextW(st.search_edit, wstr.as_ptr());
-                            }
+                            pending_edit_vis = st.set_active_tab(InspectTab::Processes);
+                            let q = pid.to_string();
+                            st.filter_text = q.clone();
                             st.scroll_y = 0;
                             st.selected_index = None;
                             st.apply_filter();
+                            pending_search_text = Some((st.search_edit, q));
                             switched = true;
                         }
                     }
@@ -2961,6 +2977,15 @@ fn on_mouse_dblclk(hwnd: HWND, _x: i32, y: i32) {
         }
     });
 
+    // Applica modifiche al controllo EDIT solo dopo aver rilasciato il borrow di `STATE`:
+    // `SetWindowTextW` invia sincronamente `WM_COMMAND(EN_CHANGE)` che richiama `STATE`.
+    if let Some((edit, visible)) = pending_edit_vis {
+        sync_search_edit_visibility(edit, visible);
+    }
+    if let Some((edit, text)) = pending_search_text {
+        let wstr: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+        unsafe { SetWindowTextW(edit, wstr.as_ptr()) };
+    }
     if switched {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
@@ -2981,7 +3006,7 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     let mut is_it = false;
 
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
         if st.active_tab == InspectTab::Info || st.active_tab == InspectTab::Settings {
             return;
@@ -3113,7 +3138,7 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
         }
 
         STATE.with(|cell| {
-            let mut guard = cell.borrow_mut();
+            let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(st) = guard.as_mut() else { return };
             match cmd {
                 IDM_SUSPEND => st.suspend_selected(),
@@ -3239,7 +3264,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 
     let mut changed = false;
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
         st.last_mouse_x = x;
         st.last_mouse_y = y;
@@ -3258,8 +3283,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             if max_s > 0 {
                 let viewport_h = (table_bottom - table_top).max(1);
                 let total_h = st.row_count() as i32 * row_h;
-                let thumb_h = (((viewport_h as f32) / (total_h as f32)) * viewport_h as f32) as i32;
-                let thumb_h = thumb_h.clamp(st.scale(24).max(20), viewport_h);
+                let thumb_h = scrollbar_thumb_height(viewport_h, total_h, st.scale(24).max(20));
                 let avail = (viewport_h - thumb_h).max(1);
                 let dy = y - st.scrollbar_drag_start_y;
                 let delta = ((dy as f32 / avail as f32) * max_s as f32) as i32;
@@ -3321,7 +3345,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 fn on_mouse_up(hwnd: HWND) {
     let mut changed = false;
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
         if st.is_dragging_scrollbar || st.resizing_col.is_some() {
             st.is_dragging_scrollbar = false;
@@ -3338,13 +3362,15 @@ fn on_mouse_up(hwnd: HWND) {
 
 fn on_key_down(hwnd: HWND, key: u32) {
     let mut repaint = false;
+    let mut hide_window = false;
+    let mut pending_edit_vis: Option<(HWND, bool)> = None;
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
 
         match key {
             0x71 => {
-                st.set_active_tab(InspectTab::Settings);
+                pending_edit_vis = st.set_active_tab(InspectTab::Settings);
                 repaint = true;
             }
             VK_F5 => {
@@ -3356,10 +3382,9 @@ fn on_key_down(hwnd: HWND, key: u32) {
                 st.set_status(if is_it { "Aggiornato".to_string() } else { "Refreshed".to_string() });
                 repaint = true;
             }
-            VK_ESCAPE => unsafe {
-                KillTimer(hwnd, TIMER_REFRESH);
-                ShowWindow(hwnd, SW_HIDE);
-            },
+            VK_ESCAPE => {
+                hide_window = true;
+            }
             VK_UP => {
                 let row_h = st.row_height();
                 if let Some(curr) = st.selected_index {
@@ -3565,6 +3590,16 @@ fn on_key_down(hwnd: HWND, key: u32) {
         }
     });
 
+    if hide_window {
+        unsafe {
+            KillTimer(hwnd, TIMER_REFRESH);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        return;
+    }
+    if let Some((edit, visible)) = pending_edit_vis {
+        sync_search_edit_visibility(edit, visible);
+    }
     if repaint {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
@@ -3583,9 +3618,10 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     let mem_dc = CreateCompatibleDC(hdc);
     let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
     let old_bmp = SelectObject(mem_dc, mem_bmp);
+    let mut pending_edit_move: Option<(HWND, (i32, i32, i32, i32))> = None;
 
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(st) = guard.as_mut() else { return };
 
         let is_dark = st.is_dark;
@@ -3675,7 +3711,11 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         let edit_y = (top_h - edit_h) / 2;
         let edit_w = st.scale(200).min((w - tabs_end_x - st.scale(130)).max(st.scale(100)));
         let edit_x = w - edit_w - st.scale(14);
-        SetWindowPos(st.search_edit, null_mut(), edit_x, edit_y, edit_w, edit_h, SWP_NOZORDER);
+        let new_edit_rect = (edit_x, edit_y, edit_w, edit_h);
+        if st.search_edit_rect != new_edit_rect {
+            st.search_edit_rect = new_edit_rect;
+            pending_edit_move = Some((st.search_edit, new_edit_rect));
+        }
 
         if st.active_tab == InspectTab::Processes || st.active_tab == InspectTab::Sockets {
             let is_grouped = if st.active_tab == InspectTab::Processes { st.group_procs } else { st.group_sockets };
@@ -4314,8 +4354,7 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
 
                 // Cursore (thumb)
                 let total_h = st.row_count() as i32 * row_h;
-                let thumb_h = (((viewport_h as f32) / (total_h as f32)) * viewport_h as f32) as i32;
-                let thumb_h = thumb_h.clamp(st.scale(24).max(20), viewport_h);
+                let thumb_h = scrollbar_thumb_height(viewport_h, total_h, st.scale(24).max(20));
                 let avail = (viewport_h - thumb_h).max(1);
                 let thumb_y = viewport_top + ((st.scroll_y as f32 / max_s as f32) * avail as f32) as i32;
 
@@ -4539,6 +4578,10 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     SelectObject(mem_dc, old_bmp);
     DeleteObject(mem_bmp);
     DeleteDC(mem_dc);
+
+    if let Some((edit, rect)) = pending_edit_move {
+        apply_search_edit_bounds(edit, rect);
+    }
 }
 
 unsafe fn create_gdi_font(dpi: u32, pt: i32, weight: i32, mono: bool) -> HFONT {
@@ -6005,20 +6048,16 @@ unsafe fn paint_info_page(dc: HDC, w: i32, h: i32, is_dark: bool, st: &mut Inspe
 }
 
 fn handle_info_click(hwnd: HWND, x: i32, y: i32) -> bool {
-    let (author_rc, repo_rc, btn_rc, dl_rc, card2_rc) = STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|st| {
-                (
-                    st.info_author_rect,
-                    st.info_repo_rect,
-                    st.info_update_btn_rect,
-                    st.info_download_btn_rect,
-                    st.info_card2_author_rect,
-                )
-            })
-            .unwrap_or_default()
-    });
+    let (author_rc, repo_rc, btn_rc, dl_rc, card2_rc) = with_state(|st| {
+        (
+            st.info_author_rect,
+            st.info_repo_rect,
+            st.info_update_btn_rect,
+            st.info_download_btn_rect,
+            st.info_card2_author_rect,
+        )
+    })
+    .unwrap_or_default();
 
     // 1. Link email autore nell'intestazione
     if (author_rc.left..=author_rc.right).contains(&x) && (author_rc.top..=author_rc.bottom).contains(&y) {
@@ -6173,6 +6212,7 @@ mod tests {
             edit_brush_dark: null_mut(),
             edit_brush_light: null_mut(),
             icon_96: null_mut(),
+            search_edit_rect: (0, 0, 0, 0),
         };
 
         st.apply_sorting();
@@ -6313,6 +6353,7 @@ mod tests {
             edit_brush_dark: null_mut(),
             edit_brush_light: null_mut(),
             icon_96: null_mut(),
+            search_edit_rect: (0, 0, 0, 0),
         };
 
         st.apply_sorting();
@@ -6350,5 +6391,14 @@ mod tests {
         let fhd_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
         let (w_f, h_f) = target_inspect_size(96, fhd_100);
         assert_eq!((w_f, h_f), (1100, 700));
+    }
+
+    #[test]
+    fn scrollbar_thumb_height_never_panics_on_tiny_viewport() {
+        assert_eq!(scrollbar_thumb_height(10, 500, 48), 10);
+        assert_eq!(scrollbar_thumb_height(0, 500, 24), 0);
+        assert_eq!(scrollbar_thumb_height(200, 0, 24), 0);
+        assert_eq!(scrollbar_thumb_height(200, 1000, 24), 40);
+        assert_eq!(scrollbar_thumb_height(200, 5000, 24), 24);
     }
 }

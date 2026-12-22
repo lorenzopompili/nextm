@@ -306,7 +306,9 @@ unsafe extern "system" fn hover_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let (ax, ay) = ANCHOR_POS.with(|c| c.get());
                 let mut target_pos: Option<(i32, i32, i32, i32)> = None;
                 CURRENT_DATA.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
                         st.snapshot.dpi = target_dpi;
                         st.layout = compute_layout_in_work(&st.snapshot, mon.work);
                         let (px, py) =
@@ -328,7 +330,9 @@ unsafe extern "system" fn hover_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ShowWindow(hwnd, SW_HIDE);
             }
             CURRENT_DATA.with(|cell| {
-                *cell.borrow_mut() = None;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
             });
             0
         }
@@ -337,7 +341,9 @@ unsafe extern "system" fn hover_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
                 CURRENT_DATA.with(|cell| {
-                    if let Some(state) = cell.borrow().as_ref() {
+                    if let Ok(guard) = cell.try_borrow()
+                        && let Some(state) = guard.as_ref()
+                    {
                         paint_hover(hwnd, hdc, state);
                     }
                 });
@@ -421,7 +427,9 @@ impl HoverWindow {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
             CURRENT_DATA.with(|cell| {
-                *cell.borrow_mut() = None;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
             });
         }
         // Forza ricalcolo completo alla prossima apparizione (utile dopo cambio schermo/DPI).
@@ -492,7 +500,9 @@ impl HoverWindow {
         self.monitor_work = mon.work;
 
         CURRENT_DATA.with(|cell| {
-            *cell.borrow_mut() = Some(HoverRenderState { snapshot: data, layout });
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = Some(HoverRenderState { snapshot: data, layout });
+            }
         });
 
         unsafe {
@@ -537,7 +547,9 @@ impl Drop for HoverWindow {
             }
         }
         CURRENT_DATA.with(|cell| {
-            *cell.borrow_mut() = None;
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = None;
+            }
         });
     }
 }
@@ -1076,7 +1088,9 @@ unsafe fn paint_hover(hwnd: HWND, hdc: HDC, state: &HoverRenderState) {
 
     let dpi = data.dpi.max(96);
     let (font_title, font_body, font_mono) = HOVER_FONTS.with(|cell| {
-        let mut opt = cell.borrow_mut();
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return (null_mut(), null_mut(), null_mut());
+        };
         if opt.as_ref().is_none_or(|f| f.dpi != dpi) {
             *opt = Some(HoverFonts::new(dpi));
         }

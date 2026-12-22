@@ -161,5 +161,52 @@ Quando l'utente richiede di rilasciare una nuova versione `vX.Y.Z`:
    ```powershell
    git -C $dst push origin develop main --tags
    ```
-2. **Notifica per l'utente:**
-   Avvisare l'utente che entrambi i repository (GitLab e GitHub) sono stati allineati, compilati, testati, taggati e pushati con successo.
+
+### Fase F — Pulizia Build Cache e Vecchie Versioni (`rust/nextm` e `public/nextm`)
+Dopo ogni rilascio verificato (inclusa la GitHub Release del tag `vX.Y.Z`), ripulire sempre gli artefatti obsoleti e le cache Cargo in entrambi i repository per evitare accumuli di gigabyte su disco:
+
+```powershell
+$src = "C:\Users\loren\Documents\_home\personal\git\rust\nextm"
+$dst = "C:\Users\loren\Documents\_home\personal\git\rust\public\nextm"
+$ver = "X.Y.Z"
+$keepDist = @(
+    "nextm-setup-v$ver.exe",
+    "nextm-v$ver-windows-x64.exe",
+    "nextm-v$ver-windows-x64-portable.zip",
+    "SHA256SUMS.txt"
+)
+
+# 1. Cache Cargo non necessarie in entrambi i repo
+foreach ($repo in @($src, $dst)) {
+    foreach ($sub in @("debug", "aarch64-pc-windows-msvc", "tmp")) {
+        $p = Join-Path "$repo\target" $sub
+        if (Test-Path $p) { Remove-Item -Path $p -Recurse -Force }
+    }
+    Get-ChildItem "$repo\target" -Directory -Filter "review-e*" -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force
+}
+
+# 2. In rust/nextm\target\release mantenere solo nextm.exe
+if (Test-Path "$src\target\release") {
+    Get-ChildItem "$src\target\release" -Force |
+        Where-Object { $_.Name -ne "nextm.exe" } |
+        Remove-Item -Recurse -Force
+}
+
+# 3. In public/nextm rimuovere interamente target\release (non serve dopo il sync di dist)
+if (Test-Path "$dst\target\release") {
+    Remove-Item -Path "$dst\target\release" -Recurse -Force
+}
+
+# 4. In target\dist di entrambi i repo mantenere solo la versione corrente vX.Y.Z + SHA256SUMS.txt
+foreach ($repo in @($src, $dst)) {
+    $distDir = "$repo\target\dist"
+    if (Test-Path $distDir) {
+        Get-ChildItem $distDir -Force |
+            Where-Object { $keepDist -notcontains $_.Name } |
+            Remove-Item -Recurse -Force
+    }
+}
+```
+
+Al termine verificare lo spazio occupato su entrambi i repository e `git status --short` pulito, quindi notificare l'utente che GitLab e GitHub sono allineati, rilasciati, taggati e ripuliti (con solo `vX.Y.Z` conservata).

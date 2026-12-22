@@ -5,13 +5,13 @@
 <h1 align="center">nextm</h1>
 
 <p align="center">
-  <strong>Lightweight System Monitor, Compact Task Manager, Windows Services Manager & Network Connections Inspector (TCPView Slim) for Windows 11</strong><br />
+  <strong>Lightweight System Monitor, Task Manager, Network &amp; Service Inspector, ClickPaste &amp; Diagnostics Suite for Windows 11</strong><br />
   <em>Crafted with precision by <strong>Lorenzo Pompili</strong></em>
 </p>
 
 <p align="center">
-  <a href="#-why-nextm-was-created"><img src="https://img.shields.io/badge/Origin-Personal%20Vision-blue.svg" alt="Origin" /></a>
-  <img src="https://img.shields.io/badge/Language-Rust%202024-orange.svg" alt="Rust 2024" />
+  <a href="https://github.com/lorenzopompili/nextm/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-0078D4.svg" alt="Release v0.2.0" /></a>
+  <img src="https://img.shields.io/badge/Language-Rust%201.100%20%7C%20Edition%202024-orange.svg" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20(x64%20%7C%20ARM64)-0078D4.svg" alt="Windows 11" />
   <img src="https://img.shields.io/badge/GUI-Pure%20Win32%20GDI-success.svg" alt="Pure Win32 GDI" />
   <img src="https://img.shields.io/badge/Runtime%20DLLs-0%20External-brightgreen.svg" alt="Zero External DLLs" />
@@ -22,172 +22,123 @@
 
 ## 💡 Why nextm was created
 
-> *"I needed a monitor and task manager that was instant to open and use, consumed negligible system resources, and brought together everything I need on a daily basis in a single place: unobtrusive system tray monitoring, quick process management, Windows service control, and a slim, immediate version of TCPView."*  
+> *"I needed a monitor and task manager that was instant to open and use, consumed negligible system resources, and brought together everything I need on a daily basis in a single place: unobtrusive system tray monitoring, deep process inspection, Windows service control, live network diagnostics, and practical tools like ClickPaste."*  
 > — **Lorenzo Pompili**, creator of nextm
 
-On modern Windows, essential system diagnostic utilities have become bloated and fragmented:
-- **Windows Task Manager** has transitioned to modern XAML/WinUI frameworks, consuming hundreds of megabytes of RAM, taking seconds to open, and incurring noticeable background CPU overhead.
-- Managing or restarting a background Windows service requires opening the sluggish and dated Microsoft Management Console (`services.msc`).
-- Diagnosing active network sockets, listening ports, or rogue outbound connections requires launching heavy external utilities like Sysinternals TCPView.
-- Third-party system monitors often install intrusive ring-0 kernel drivers, demand permanent Administrator privileges, harvest telemetry, or consume more resources than the system components they monitor.
-
-**nextm was built to solve all of this in a single ~1 MB self-contained binary:**
-1. **Instantaneous:** Launches in under 95 milliseconds, idling at less than 3 MB of RAM and ~0.6% of a single core.
-2. **All-in-One Powerhouse:** Combines Process Management (hierarchical tree), Network Connections (TCP/UDP), Windows Services, Startup Apps, System Telemetry, and Settings in a unified, flicker-free window.
-3. **Zero Ring-0 / Zero Kernel Drivers:** Reads CPU/ACPI thermal zones, GPU metrics (D3DKMT), and NVMe/SSD telemetry using official Windows/NT APIs without deploying third-party kernel drivers.
-4. **Zero External Runtime Dependencies:** Written in 100% pure Rust with direct Win32/NT system APIs and double-buffered GDI. No .NET, WebView2, Electron, or Visual C++ Redistributable required.
-5. **Native Bilingual Interface (English & Italian):** Automatically aligns with the Windows display language out of the box, with instant live switching available in Settings.
+On modern Windows, diagnostic utilities are often bloated, fragmented, or require heavy runtimes and kernel drivers. **nextm v0.2.0** packs everything into a single **~1.6 MB** self-contained native binary:
+1. **Instant & Light:** Launches in under 100 ms, built in pure Rust + double-buffered Win32 GDI (no .NET, WebView2, Electron, or VC++ Redistributable).
+2. **All-in-One Single-Window UX:** Organized around a collapsible **hamburger sidebar** with expandable accordions, inline panels (zero popup clutter), `? Info` help banners on every view, and native floating tooltips explaining every control.
+3. **Zero Kernel Drivers & Strict Hardening:** Only **15 native Windows/UCRT static DLL imports** (verified by `xtask check-imports`, empty delay-load table, `DependentLoadFlags: 0x0800`); optional system DLLs (`dwmapi.dll`, `iphlpapi.dll`, `winhttp.dll`, `wlanapi.dll`, `powrprof.dll`, `shcore.dll`, `uxtheme.dll`) are loaded strictly from `System32` on demand.
+4. **Native Bilingual UI (English & Italian):** Automatically detects the Windows display language (`Auto (OS)`: Italian on Italian Windows, English on all other languages) with instant live switching in **Settings**.
 
 ---
 
-## ✨ Core Features
+## ✨ What's in v0.2.0
 
-### 1. Unobtrusive System Tray Monitoring
-- **Independent or Combined Metrics:** Display dedicated, real-time tray icons for:
-  - **CPU:** Global utilization (Standard occupancy or PDH Utility scaled to nominal/turbo clock speeds) with per-core saturation detection (subtle amber 1–4 segment indicator bar) and active **Thermal/Power Throttling detection** (`⚠️ THERMAL / POWER THROTTLING ACTIVE`) via `CallNtPowerInformation`.
-  - **RAM:** Physical memory percentage, used GiB, and available GiB.
-  - **Network:** Real-time download and upload speeds with dynamic auto-scaling (B/s, KB/s, MB/s, GB/s, or bit/s).
-  - **Disk I/O Throughput:** Real-time Read and Write speeds (MB/s or KB/s) for all connected drives (internal NVMe/SATA SSDs and external USB drives) via `IOCTL_DISK_PERFORMANCE`.
-  - **Hardware Temperatures:** ACPI/CPU thermal zones, discrete/integrated GPU, and NVMe SSD / storage drives.
-  - **Dedicated GPU Usage %:** Real-time GPU load percentage with dedicated graphics card pixel-art glyph and tiered alert coloring.
-- **Customizable Icon Styles:**
-  - **Numbers Only:** High-definition tabular pixel-art digits specifically rasterized for 16, 20, 24, 28, and 32 px tray sizes.
-  - **Icon + Number:** Thematic pixel-art glyph (microchip, DIMM, thermometer, graphics card, drive) with values underneath.
-- **Intelligent Contrast & Theme Awareness:** Dynamically adapts foreground contrast to light/dark Windows taskbars, transitions to amber at 70% and red at 90% (with anti-jitter hysteresis), and provides full Windows High Contrast Mode support.
-- **Rich, Flicker-Free Hover Summary Panel:** Hovering over any tray icon renders a clean, anchored floating card (without stealing focus from your active application) detailing all hardware resources, per-core logical loads, disk throughput, thermal throttling state, and a customizable list of top resource-consuming processes (from 1 to 25).
+### 1. System Tray Monitoring & Rich Hover Popup
+- **Modular Tray Icons:** Independently toggle CPU %, RAM %, GPU %, Network rate, ACPI/CPU temp, GPU temp, Disk temp, and a dedicated **ClickPaste** tray icon.
+- **Customizable Icon Style:** Numbers-only crisp pixel-art digits or icon + digits, light/dark taskbar adaptation, High Contrast support, amber/red thresholds with hysteresis, EcoQoS, display-off pause, and battery saver slowdown.
+- **Flicker-Free Per-Monitor DPI Hover Card:** Adapts cleanly across mixed-DPI multi-monitor setups, clamps to the monitor work area, and supports optional toggles for **top CPU/RAM/Network processes**, **per-core loads**, **disk I/O & space**, **30s sparklines**, **GPU/VRAM**, **local Wi-Fi & ping** (no HTTP), **Mic/Cam privacy indicator**, **NVMe SMART**, and **system health counts**.
+- **1:1 Right-Click Tray Menu:** Mirrors the entire sidebar hierarchy plus **Quick actions** (`Window → Details Crosshair`, `Window → Connections Crosshair`, `ClickPaste tray icon`, `Keep Awake`, `Flush DNS`, `Copy local IP`). Guarded so the hover popup never overlaps an open context menu.
 
 ---
 
-### 2. Unified Inspection Window ("The Big Step")
-A single **left-click** or **double-click** on any nextm tray icon brings up the main inspection window, styled with Windows 11 DWM rounded corners, native dark/light mode, and zero flicker:
+### 2. Unified Single-Window Sidebar (KISS Layout)
 
-```
-┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│   [ Processes ]   [ Connections ]   [ Services ]   [ Startup Apps ]   [ Settings ]   [ About ]          │
-└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```text
+≡ nextm
+  P Processes
+  R Network ▾          Connections  |  Live Feed  |  Interfaces & IP
+  S System  ▾          Services  |  Startup  |  Disks & SMART  |  Privacy (Mic/Cam)  |  Events & Crashes
+  T Tools   ▾          ClickPaste  |  Keep Awake  |  Quick actions  |  Diagnostics
+  ───────────────────────────────────
+  * Settings
+  / Search all         (Ctrl+K inline — includes Lock Finder)
+  i About
 ```
 
-#### 🔹 Processes Tab (Snappy Task Manager)
-- High-frequency kernel scanning via `NtQuerySystemInformation(SystemProcessInformation)`.
-- **Hierarchical Tree View:** Groups multiple instances of the same executable (e.g. web browsers, Discord, background daemons) with instant expand/collapse via arrow keys, Spacebar, or mouse click.
-- **In-Depth Metrics:** CPU %, Working Set (physical RAM), Private Bytes (commit charge), active threads, open network sockets, and hosted Windows services count.
-- **Quick Kill for Hung Windows:** Continuously monitors UI responsiveness via `IsHungAppWindow`. Instantly renders a high-visibility header banner with one-click `[Kill now]` action and flags the frozen application in the list with `[⚠️ Not Responding]`.
-- **Memory Leak Hunter:** Continuously inspects private memory trends, flagging persistent, monotonic memory bloat ($\ge 15\text{ MB}$ without release) with `[⚠️ Leak +X MB]`. Instantly filterable in the search bar via `leak:` or `leak`.
-- **Real-Time Instant Search:** Zero-allocation ASCII search filter for instant matching against process names, PIDs, hosted services, or memory leaks.
-- **Safe Forced Termination:** End unresponsive tasks directly from the grid with the `Del` key or the action button.
+#### Processes & 7-Tab Process Details
+- **Grouped Tree & Flat Views:** Expand/collapse by executable name, real-time filtering (`orphan`, `handle`, `gdi`, `leak`), sorting, **Quick Kill** banner for hung windows (`IsHungAppWindow`), **Memory Leak Hunter**, and **`Target` (Window → PID)** crosshair.
+- **Dedicated 7-Tab Process Detail Inspector** (native Windows 11 title bar & standard close button):
+  1. **Overview:** 3-card summary, command line, CWD, VRAM, priority class, CPU core affinity, EcoQoS toggle, suspend/resume/kill process or full process tree.
+  2. **PE:** Pure-Rust PE parser showing ASLR/DEP/CFG mitigations, imports, and missing DLLs.
+  3. **Environment:** Process environment variables from PEB.
+  4. **Threads:** Thread list with NT `KWAIT_REASON`.
+  5. **Modules:** Loaded DLLs.
+  6. **Handles:** Asynchronous kernel handle scan (anti-deadlock).
+  7. **Services & Sockets:** Explodes `svchost.exe` into its hosted Windows services (Start/Stop), lists **direct PID TCP/UDP sockets** with one-click **Close** (IPv4 TCP), AND walks the **descendant process tree** (`WindowsTerminal.exe → pwsh.exe → claude.exe / node.exe`) to display **child process connections** with PID-reuse protection.
 
-#### 🔹 Network Connections Tab (Slim TCPView)
-- Direct inspection of extended TCP and UDP tables (both IPv4 and IPv6) via `iphlpapi.dll`.
-- **$O(1)$ Process Correlation:** Automatically maps local and remote ports and endpoints to their parent process name and PID.
-- **Geo-IP Scope Classification:** Categorizes every remote endpoint into `[LAN]` (private RFC 1918), `[WAN]` (public internet), `[Loopback]` (localhost), or `[CGNAT]`.
-- **One-Click WHOIS & Geolocation:** Context menu (right-click) on WAN sockets to query `ipinfo.io` (IP address, ISP, AS number, country/city) directly in your default web browser.
-- Displays all TCP states (`Established`, `Listen`, `TimeWait`, `CloseWait`, etc.).
-- Groups sockets by application with a fast action to **terminate/close active TCP connections**.
+#### Network (`Connections`, `Live Feed`, `Interfaces & IP`)
+- **Connections:** Extended TCP/UDP tables (IPv4/IPv6) with process correlation, `[LAN]`/`[WAN]`/`[Loopback]`/`[CGNAT]` badges, one-click WHOIS (`ipinfo.io`), TCP close, and **`Target` crosshair** that jumps directly to **Process Details → Services & Sockets**.
+- **Live Feed:** Real-time stream of newly opened (`+`) and closed (`-`) TCP/UDP connections with Pause/Resume, Clear, **Copy feed**, and draggable scrollbar.
+- **Interfaces & IP:** 3 KPI summary cards (**Public IP** via `winhttp.dll` on demand only, **Default Gateway + ICMP ping**, **Active DNS + ICMP ping**), separate sections for **Physical adapters** and **Virtual / VPN / Tunnel adapters** (avoiding misleading `100000 Mbps` labels by showing `virtual (nominal)` and clean `Gbps`/`Mbps` formatting), plus `DHCP/Static`, `MTU`, `MAC`, Wi-Fi SSID/signal/TX/RX, and **Copy summary**.
 
-#### 🔹 Windows Services Tab
-- Native interface to the Windows Service Control Manager (`advapi32.dll`).
-- Dissects composite host processes (e.g. reveals exactly which service runs inside which `svchost.exe` instance).
-- Real-time service states (Running, Stopped, Paused, etc.).
-- One-click controls to **Start** or **Stop** any Windows service.
+#### System Monitoring (`Services`, `Startup`, `Disks & SMART`, `Privacy`, `Events & Crashes`)
+- **Services:** SCM service browser linked to host PIDs with Start/Stop.
+- **Startup:** Scans `HKCU\Run`, `HKLM\Run` (64/32-bit), Startup folders (`.lnk` parser), and Store/MSIX apps with Task Manager–compatible `StartupApproved` enable/disable.
+- **Disks & SMART:** Mounted volume space and NVMe S.M.A.R.T. health (`CreateFileW`, remaining life %, temperature, media errors; requires Admin for NVMe logs).
+- **Privacy (Mic/Cam):** Read-only real-time check of apps accessing microphone or webcam via Windows ConsentStore.
+- **Events & Crashes:** Recent application crashes, hangs, Kernel-Power 41, Disk, and WHEA events with one-click **Copy report**.
 
-#### 🔹 Startup Apps Tab
-- Scans all Windows 11 startup locations: `HKCU\Run`, `HKLM\Run` (64-bit & 32-bit WOW64 views), User and Common Startup folders (including pure-Rust MS-SHLLINK `.lnk` parsing), and Store / MSIX packaged startup tasks (`SystemAppData` + `AppxManifest.xml`).
-- Dynamically loads publisher/description metadata (`version.dll`, `shlwapi.dll` `SHLoadIndirectString`) and reads/writes Task Manager–compatible 12-byte `StartupApproved` states and MSIX `State` values while respecting Group Policy locks.
-- Instant filtering, 5-column sorting (*Name*, *Publisher*, *Source*, *Status*, *Command*), and actions via buttons, right-click menu, or keyboard (`Space` to **Enable / Disable**, double-click to **Open File Location**, or **Copy Command**).
+#### Tools (`ClickPaste`, `Keep Awake`, `Quick actions`, `Diagnostics`)
+- **ClickPaste:** Types clipboard text as real keystrokes where `Ctrl+V` is blocked — dedicated tray icon, compact `220×220` Z-order-walk crosshair (zero Windows 11 notification bell flicker), **manual editable fields** (`ms/char`, start delay, max chars), newline modes (`Enter`, `Shift+Enter`, `Tab`, `None`), trim trailing newline, VM/RDP Virtual-Key fallback, clear clipboard after typing, and instant **`Win+Esc` / `Esc` abort**.
+- **Keep Awake (Caffeine):** Editable duration in minutes (`0` = always on) via Windows Power API.
+- **Quick actions:** Window→PID crosshair, Flush DNS, Copy local IPv4.
+- **Diagnostics:** **Spike Snapshot** (CPU/RAM/I/O offenders), **Flash Procs** (captures short-lived processes every 200 ms), and **Installer Diff** (compare startup, services & ports before/after installing software).
 
-#### 🔹 Built-in Settings Tab
-Cleanly structured into customizable visual cards:
-1. **Metrics & Icons:** Toggle tray icons individually or in combination (CPU, RAM, Network, Disk I/O, ACPI, GPU Temp, GPU Usage %), select icon visual presentation (Numbers Only vs Icon + Number), choose network measurement units (Bytes/s vs Bits/s), and select interface language (**Auto OS**, **Italiano**, or **English**).
-2. **Computation & Performance:** Choose between Standard CPU and PDH Utility modes, toggle per-core hover breakdown, adjust telemetry polling frequency (1s, 2s, 5s), activate Windows EcoQoS efficiency, and configure the number of Top offending processes displayed on hover (free-range 1 to 25).
-3. **Proactive Alerts & Critical Thresholds:** Set custom critical alert percentages (1% to 100%) for CPU, RAM, and thermal alarm triggers.
-4. **Blackbox Flight Recorder:** Enable or disable continuous telemetry logging to `%LOCALAPPDATA%\nextm\blackbox\nextm_blackbox.csv` with automatic 5 MB rotation for post-crash diagnosis and hardware troubleshooting.
-5. **Startup & Privileges:**
-   - **Start with Windows:** Standard user auto-start registry key (`Run`).
-   - **Start with Highest Privileges (Admin Task):** Creates a Windows Scheduled Task (`schtasks /rl highest`) to launch nextm elevated at login **without triggering a UAC prompt**.
-   - **"🛡️ Restart as Administrator" Button:** On-demand privilege elevation with seamless single-instance handoff.
-   - Storage mode indicator (Windows Registry vs portable `nextm.ini`).
+#### Inline `Search all` (`Ctrl+K`) — Includes Lock Finder
+- Built directly into the sidebar right below **Settings** (zero popup window, zero duplicate buttons in top bars).
+- Searches simultaneously across **Processes (`PROC`)**, **TCP/UDP Ports (`PORT`, exact `:8080` match)**, **Locked Files (`LOCK`, type a path like `C:\path\file`)**, **Network/IP/DNS/MAC/SSID (`NET`)**, **Services (`SVC`)**, **Startup (`AUTO`)**, **Disks (`DISK`)**, **Privacy (`PRIV`)**, **Crashes (`EVNT`)**, and **Views/Tools (`VIEW`)** with full keyboard navigation (`↑↓` + `Enter`).
 
-#### 🔹 About Tab
-- High-definition branding, build version, author attribution to **Lorenzo Pompili**, and live security token state (Elevated Administrator with `SeDebugPrivilege` vs Standard User).
+#### Settings & About
+- 3 clean cards: **Tray Icons & Power**, **Hover Popup & Metrics**, **System, Language & Alerts** (`Auto (OS)` showing detected `(Auto: IT)` / `(Auto: EN)`, manual `Italiano` / `English`, autostart user & Admin Task, CPU/RAM/Disk alerts, Blackbox CSV recorder, update check).
 
 ---
 
-## 🚀 Installation & Getting Started
+## 🚀 Installation & Downloads
 
-nextm is distributed in two formats:
+Download the latest release from [GitHub Releases](https://github.com/lorenzopompili/nextm/releases/tag/v0.2.0):
 
-### Option A: Modern Windows Installer (Recommended)
+### Option A: Windows Installer (Recommended)
 Download `nextm-setup-v0.2.0.exe`:
-- **Bilingual Setup:** Select between **English** and **Italiano** at launch.
-- **No UAC Required:** Installs cleanly to `%LOCALAPPDATA%\Programs\nextm`.
-- Creates Start Menu and optional Desktop shortcuts.
-- Configures automatic startup at login.
-- **100% Clean Uninstaller:** Integrated into *Windows Settings › Installed Apps*. Safely terminates running instances, deletes scheduled tasks, cleans application binaries, and purges all user registry keys (`HKCU\Software\nextm`).
+- **Bilingual Setup:** English and Italiano.
+- **No UAC Required:** Installs to `%LOCALAPPDATA%\Programs\nextm` by default (or `Program Files` when elevated).
+- **Clean Uninstaller:** Removes process, scheduled tasks, files, and `HKCU\Software\nextm` registry keys.
 
-### Option B: Self-Contained Portable Edition
-Download `nextm.exe` or `nextm-v0.2.0-windows-x64-portable.zip`:
-- A single, self-contained binary with zero installers and zero prerequisites.
-- Run `nextm.exe` from any directory, desktop, or USB thumb drive.
-- Create an empty **`nextm.ini`** file in the same folder to activate **Pure Portable Mode**: nextm will store all settings locally without writing to the Windows Registry.
+### Option B: Standalone / Portable Edition
+Download `nextm-v0.2.0-windows-x64.exe` / `nextm-v0.2.0-windows-arm64.exe` or the portable `.zip`:
+- Place an empty **`nextm.ini`** next to `nextm.exe` to enable **Pure Portable Mode** (all settings stored locally, zero Registry writes).
+
+### Verify SHA-256 Checksums
+Check against `SHA256SUMS.txt` included in every release.
 
 ---
 
 ## 🎮 Quick Controls & Shortcuts
 
-| Action / Shortcut | Description |
+| Action / Shortcut | Effect |
 |---|---|
-| **Left Click** or **Double Click** (tray icon) | Toggles the **Unified Inspection Window** |
-| **Mouse Hover** (tray icon) | Opens the compact floating telemetry summary card |
-| **Right Click** (tray icon) | Opens the quick context menu (Inspect, Settings, Exit) |
-| **F5** (in inspection window) | Manually forces an instant telemetry refresh |
-| **Up / Down Arrows** | Navigates through list rows |
-| **Left / Right Arrows** or **Space** | Expands or collapses process/socket hierarchy groups |
-| **Del / Delete** | Terminates the selected process or closes active network connection |
+| **Left Click / Double Click** (tray icon) | Toggles the main inspection window |
+| **Mouse Hover** (tray icon) | Shows the floating telemetry summary card |
+| **Right Click** (tray icon) | Opens the full 1:1 context menu (hover suppressed) |
+| **`Ctrl+K`** (in main window) | Jumps straight to inline **Search all** |
+| **`Win+Esc` / `Esc`** (ClickPaste) | Immediately stops typing or cancels crosshair |
+| **`F5`** | Refreshes active view / process detail |
+| **`Space` / Arrows / `Del`** | Expand/collapse groups, navigate, toggle startup, terminate process |
 
 ---
 
-## 🔬 Benchmarks & Real-World Footprint
+## 🛠️ Building from Source
 
-Profiled using `cargo xtask bench` on Windows 11 with all telemetry modules active:
+Toolchain is pinned via `rust-toolchain.toml` (**Rust 1.100.1**, Edition 2024, `windows-sys 0.101`, `windows-link 0.101`).
 
-| Metric | Result | Description |
-|---|---|---|
-| **Binary Size** | ~1.6 MB | Unified sidebar, 7-tab inspector, ClickPaste, raster fonts & telemetry engine |
-| **Private Commit (RAM)** | ~2.9 MB | Full telemetry, process trees & socket correlation running |
-| **Private Working Set** | ~2.4 MB | Minimal physical RAM occupancy |
-| **CPU Usage** | ~0.6% | Single logical core at idle base frequency |
-| **Startup Time** | ~95 ms | Cold launch from double-click to ready tray |
-| **Context Switches** | ~5.4 / s | Zero busy-wait loops, event-driven timers |
-| **GDI Objects** | 0 persistent | Bitmaps and DC buffers strictly managed with RAII |
-| **PE DLL Imports** | 15 native DLLs | Strictly native Windows/UCRT APIs; zero third-party DLLs |
-
----
-
-## 🛠️ For Developers
-
-### Prerequisites
-- **Rust:** Recent stable toolchain (defined in `rust-toolchain.toml`).
-- **Visual Studio Build Tools:** Windows SDK for the MSVC target (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`).
-- *(Optional)* **Inno Setup 6:** Required to compile the installer (`winget install JRSoftware.InnoSetup`).
-
-### Common Commands
 ```powershell
-# Build release binary
-cargo build --release -p nextm
-
-# Run complete workspace test suite (230+ tests)
-cargo test --workspace
-
-# Lint codebase (strict zero-warning policy)
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Validate PE imports (ensures zero external DLL dependencies)
-cargo xtask check-imports target/release/nextm.exe
-
-# Validate binary size against established size budget
-cargo xtask check-size target/release/nextm.exe --budget size-budget-x86_64-pc-windows-msvc.txt
-
-# Build portable zip, installer exe, and generate SHA256SUMS.txt
+cargo test --workspace
+cargo build --release -p nextm
+cargo run -p xtask -- check-imports target/release/nextm.exe
+cargo run -p xtask -- check-size target/release/nextm.exe --budget size-budget-x86_64-pc-windows-msvc.txt
 cargo run -p xtask -- dist
 ```
 
@@ -197,12 +148,9 @@ cargo run -p xtask -- dist
 
 **Lorenzo Pompili**  
 - Email: [lorenzo.pompil@gmail.com](mailto:lorenzo.pompil@gmail.com)  
-- Repository: [nextm on GitLab](https://gitlab.com/p3678/nextm)
-
----
+- Primary dev repo: [nextm on GitLab](https://gitlab.com/p3678/nextm)  
+- Public releases: [nextm on GitHub](https://github.com/lorenzopompili/nextm)
 
 ## 📄 License
 
-Distributed under the dual open-source licenses:
-- [MIT License](LICENSE-MIT)
-- [Apache License 2.0](LICENSE-APACHE)
+Dual-licensed under [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE).
